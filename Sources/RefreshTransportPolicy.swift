@@ -25,19 +25,23 @@ public enum RefreshTransportPolicy {
         if mode == .remoteServer {
             return .init(transport: .proxy, reason: "Explicit upstream remote-server configuration")
         }
-        guard mode == .localVPN, utun else {
+        // EXPERIMENT wifiDirect: same transports as localVPN, but the route is
+        // the device's own Wi-Fi LAN address, so no utun is required (the
+        // endpoint probe in DeviceConnectionManager decides reachability and
+        // falls back to the loopback tunnel peer when direct fails).
+        guard mode == .wifiDirect || (mode == .localVPN && utun) else {
             return .init(transport: .unavailable, reason: "Local VPN requires a reachable utun route; IPSec alone is not an upstream local-VPN route")
         }
         if modernOS {
             guard pairing == .rppairing else {
                 return .init(transport: .unavailable, reason: "iOS 17.0+ requires Remote Pairing (rppairing); Lockdown is not supported on iOS 17+")
             }
-            return .init(transport: .remotePairing, reason: "RemotePairing over local VPN")
+            return .init(transport: .remotePairing, reason: mode == .wifiDirect ? "RemotePairing over Wi-Fi direct (experiment)" : "RemotePairing over local VPN")
         } else {
             guard pairing == .lockdown else {
                 return .init(transport: .unavailable, reason: "iOS < 17 requires Lockdown pairing; Remote Pairing is only supported on iOS 17+")
             }
-            return .init(transport: .lockdownLegacy, reason: "Standard Lockdown over local VPN")
+            return .init(transport: .lockdownLegacy, reason: mode == .wifiDirect ? "Standard Lockdown over Wi-Fi direct (experiment)" : "Standard Lockdown over local VPN")
         }
     }
 }

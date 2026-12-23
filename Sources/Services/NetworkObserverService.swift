@@ -141,6 +141,23 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                     self.proxyServer.notifyDeviceDetached()
                 }
             
+            case .wifiDirect:
+                // EXPERIMENT: effective peer already resolved (Wi-Fi direct
+                // preferred, loopback tunnel peer as fallback).
+                let effectiveIp = await manager.effectivePeerIp
+                let effectiveReachable = await manager.isEffectivePeerReachable
+                let viaDirect = await manager.effectivePeerIsWifiDirect
+                debugLog("[SIDESTORE_COREDEVICE] ENDPOINT_SELECT selected_source=\(viaDirect ? "wifiDirect" : "loopbackFallback") reachable=\(effectiveReachable)")
+                if effectiveReachable, let peer = effectiveIp {
+                    verboseLog("[minimuxer] [net] update device IP with wifi-direct effective peer: '\(peer)'")
+                    await self.endpoint.update(peer)
+                    self.proxyServer.notifyDeviceAttached(tunnelPeerIp: peer)
+                } else {
+                    verboseLog("[minimuxer] [net] wifi-direct: no reachable peer (direct and loopback fallback both down)")
+                    await self.endpoint.clear()
+                    self.proxyServer.notifyDeviceDetached()
+                }
+
             case .remoteServer:
                 let isReachable = await manager.isRemoteServerIpReachable
                 if let remoteIp = await manager.remoteServerIp {

@@ -26,6 +26,7 @@ public enum ProfileDumpMode: Sendable {
 
 public enum DeviceConnectionMode: String, Codable, Sendable {
     case localVPN      // On-device loopback VPN
+    case wifiDirect    // EXPERIMENT: direct to own Wi-Fi LAN IP, loopback VPN as fallback
     case remoteServer  // Remote server endpoint ex: externalServer on VPN, on LAN, on router, etc
     // invalid state
     case notConfigured

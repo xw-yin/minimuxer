@@ -143,8 +143,17 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             return .failure(.notStarted("Minimuxer has not been started"))
         }
 
+        // EXPERIMENT wifiDirect: reachability is decided by the endpoint
+        // probe below (direct LAN address or loopback fallback), so neither
+        // the Wi-Fi-satisfied check nor a utun interface is required upfront;
+        // this is what lets cellular fall back to the loopback tunnel.
+        let earlyConnectionMode = await getConnectionMode()
+        if earlyConnectionMode == .wifiDirect {
+            await self.network.refreshEndpoint()
+        }
+
         // check connection status first
-        if withNetworkCheck && !(
+        if withNetworkCheck && earlyConnectionMode != .wifiDirect && !(
             self.network.isWifiSatisfied   /* ||
             self.network.isWiredSatisfied     ||
             self.network.isUsbSatisfied       ||
@@ -187,6 +196,11 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                     verboseLog("[SIDESTORE_COREDEVICE] LOCALVPN_UTUN_ACCEPTED transport=lockdown-coredevice")
                 }
 
+            case .wifiDirect:
+                // No utun requirement: direct LAN route preferred, loopback
+                // tunnel peer is only a fallback (see DeviceConnectionManager).
+                break
+
             case .remoteServer:
                 break
         }
@@ -207,6 +221,9 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                 case .localVPN:
                     debugLog("[minimuxer] minimuxer not ready: tunnel peer IP not available despite tunnel iface being present")
                     return .failure(.noDevice("VPN tunnel iface is up but tunnel peer IP is not yet reachable — VPN may not be routing device traffic correctly. Cause: \(error.localizedDescription)"))
+                case .wifiDirect:
+                    debugLog("[minimuxer] minimuxer not ready: wifi-direct and loopback fallback both unreachable")
+                    return .failure(.noDevice("Wi-Fi direct unreachable and no loopback tunnel peer available — connect to Wi-Fi or enable the loopback VPN. Cause: \(error.localizedDescription)"))
                 case .remoteServer:
                     debugLog("[minimuxer] minimuxer not ready: remote endpoint IP is not configured or reachable")
                     return .failure(.noDevice("Remote endpoint IP is not configured or reachable. Cause: \(error.localizedDescription)"))
@@ -221,6 +238,9 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                 case .localVPN:
                     debugLog("[minimuxer] minimuxer not ready: failed to connect to tunnel peer IP")
                     return .failure(.invalidVPN("VPN tunnel iface is up and tunnel peer IP \(deviceIp) is known, but TCP port poll failed — device may be unreachable on this interface"))
+                case .wifiDirect:
+                    debugLog("[minimuxer] minimuxer not ready: failed to connect to wifi-direct effective peer IP")
+                    return .failure(.notReachable("Wi-Fi direct effective peer \(deviceIp) is known, but TCP port poll failed — device service may not listen on the LAN interface"))
                 case .remoteServer:
                     debugLog("[minimuxer] minimuxer not ready: failed to connect to remote endpoint IP \(deviceIp)")
                     return .failure(.notReachable("Remote endpoint \(deviceIp) is configured, but TCP port poll failed — target device is unreachable"))
@@ -294,7 +314,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
     
     private func connectionNotConfiguredError() -> MinimuxerError{
-        let modes: [DeviceConnectionMode] = [.localVPN, .remoteServer]
+        let modes: [DeviceConnectionMode] = [.localVPN, .wifiDirect, .remoteServer]
         debugLog("[minimuxer] minimuxer not ready: connection mode not configured. Supported modes: \(modes)")
         return MinimuxerError.connectionModeNotConfigured("Connection mode not configured. Supported modes: \(modes)")
     }

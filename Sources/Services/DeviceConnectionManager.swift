@@ -33,6 +33,15 @@ actor DeviceConnectionManager {
     var remoteServerIp: String?
     var isRemoteServerIpReachable = false
 
+    // EXPERIMENT wifi-direct params: effective peer is either the device's own
+    // Wi-Fi LAN address (direct, no loopback VPN) or, when that probe fails,
+    // the loopback tunnel peer resolved exactly like .localVPN mode.
+    var wifiDirectIp: String?
+    var isWifiDirectReachable = false
+    var effectivePeerIp: String?
+    var isEffectivePeerReachable = false
+    var effectivePeerIsWifiDirect = false
+
     private let lock = NSLock()
     private nonisolated(unsafe) var cachedDeviceProbeTimeout: Int
 
@@ -164,6 +173,74 @@ actor DeviceConnectionManager {
                 """)
                 return true
 
+            case .wifiDirect:
+                // EXPERIMENT: try the device's own Wi-Fi LAN address first so
+                // no loopback VPN is needed on Wi-Fi; fall back to the exact
+                // .localVPN tunnel-peer resolution when direct is unreachable
+                // (cellular, AP isolation, daemon not listening on en0, ...).
+                // needs proper testing on device
+                let lastEffectivePeer = effectivePeerIp
+                let lastEffectiveReachable = isEffectivePeerReachable
+                let lastEffectiveIsDirect = effectivePeerIsWifiDirect
+                interfacesCache = NetworkIfaceScanner.scan(quiet: quietScan)
+
+                wifiDirectIp = Self.resolveWifiDirectIp(from: interfacesCache)
+                isWifiDirectReachable = await tcpProbe(wifiDirectIp)
+
+                if isWifiDirectReachable, let directIp = wifiDirectIp {
+                    effectivePeerIp = directIp
+                    isEffectivePeerReachable = true
+                    effectivePeerIsWifiDirect = true
+                    vpnIface = nil
+                    derivedPeerIp = nil
+                    derivedPeerSubnetMask = nil
+                    isDerivedPeerIpReachable = false
+                } else {
+                    let (resolvedTunnel, candidatePeer, isDerivedReachable) = await resolveLocalVPNTunnel(from: interfacesCache)
+                    vpnIface = resolvedTunnel
+                    reportedPeerIp = resolvedTunnel?.linkLayerDestinationIP?.v4?.host
+                    derivedPeerIp = candidatePeer?.ip
+                    derivedPeerSubnetMask = candidatePeer?.mask
+                    isDerivedPeerIpReachable = isDerivedReachable
+                    effectivePeerIp = isDerivedReachable ? candidatePeer?.ip : nil
+                    isEffectivePeerReachable = isDerivedReachable
+                    effectivePeerIsWifiDirect = false
+                }
+
+                let rawOverrideIp = connectionConfigCache?.getOverrideTunnelPeerIp()
+                overridePeerIp = (rawOverrideIp?.isEmpty ?? true) ? nil : rawOverrideIp
+                isOverridePeerIpReachable = await tcpProbe(overridePeerIp)
+                if isOverridePeerIpReachable, let overrideIp = overridePeerIp {
+                    effectivePeerIp = overrideIp
+                    isEffectivePeerReachable = true
+                    effectivePeerIsWifiDirect = false
+                }
+
+                if lastConnectionMode == connectionMode &&
+                    lastEffectivePeer == effectivePeerIp &&
+                    lastEffectiveReachable == isEffectivePeerReachable &&
+                    lastEffectiveIsDirect == effectivePeerIsWifiDirect
+                {
+                    debugLog("[minimuxer] [iface] wifi-direct: no effective peer change, skipping refresh")
+                    return false
+                }
+
+                connectionConfigCache?.setTunnelIfaceIp(effectivePeerIsWifiDirect ? wifiDirectIp : vpnIface?.interfaceAddresses.v4.first?.host)
+                connectionConfigCache?.setTunnelIfaceSubnetMask(effectivePeerIsWifiDirect ? nil : vpnIface?.interfaceAddresses.v4.first?.mask)
+                connectionConfigCache?.setTunnelPeerIp(effectivePeerIp)
+                connectionConfigCache?.setTunnelPeerSubnetMask(effectivePeerIsWifiDirect ? nil : derivedPeerSubnetMask)
+                connectionConfigCache?.setTunnelPeerReachable(isEffectivePeerReachable)
+                connectionConfigCache?.setOverrideTunnelPeerReachable(isOverridePeerIpReachable)
+                connectionConfigCache?.setRemoteReachable(false)
+
+                debugLog("""
+                [minimuxer] [iface] refresh - wifi-direct experiment
+                  • wifi direct ip: \(wifiDirectIp ?? "nil") reachable: \(isWifiDirectReachable)
+                  • effective peer: \(effectivePeerIp ?? "nil") reachable: \(isEffectivePeerReachable) via: \(effectivePeerIsWifiDirect ? "wifi-direct" : "loopback-fallback")
+
+                """)
+                return true
+
             case .remoteServer:
                 let rawServerIp = connectionConfigCache?.getRemoteServerIp()
                 let serverIp = (rawServerIp?.isEmpty ?? true) ? nil : rawServerIp
@@ -215,6 +292,30 @@ actor DeviceConnectionManager {
 
     static func resolveCandidatePeers(from interfaces: Set<NetInfo>) -> [CandidatePeer] {
         resolveCandidateTunnels(from: interfaces).flatMap { resolveCandidatePeers(for: $0) }
+    }
+
+    // EXPERIMENT: the device's own LAN address. en0 (Wi-Fi) first, then the
+    // personal-hotspot bridge, then other wired en* interfaces. Tunnel,
+    // cellular, loopback and AWDL interfaces are never direct candidates.
+    static func resolveWifiDirectIp(from interfaces: Set<NetInfo>) -> String? {
+        func priority(_ name: String) -> Int? {
+            let lower = name.lowercased()
+            if lower == "en0" { return 0 }
+            if lower.hasPrefix("bridge") || lower.hasPrefix("ap") { return 1 }
+            if lower.hasPrefix("en") { return 2 }
+            return nil
+        }
+        let candidates = interfaces
+            .filter { !($0 is TunnelNetInfo) && $0.isUp }
+            .compactMap { info -> (Int, String)? in
+                guard let prio = priority(info.name),
+                      let v4 = info.interfaceAddresses.v4.first,
+                      !v4.host.hasPrefix("169.254."),
+                      v4.mask != "255.255.255.255" else { return nil }
+                return (prio, v4.host)
+            }
+            .sorted { $0.0 < $1.0 }
+        return candidates.first?.1
     }
 
     private func resolveLocalVPNTunnel(from interfaces: Set<NetInfo>) async -> (tunnel: TunnelNetInfo?, candidatePeer: CandidatePeer?, isReachable: Bool) {
