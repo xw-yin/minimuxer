@@ -209,7 +209,8 @@ actor DeviceConnectionManager {
 
                 let rawOverrideIp = connectionConfigCache?.getOverrideTunnelPeerIp()
                 overridePeerIp = (rawOverrideIp?.isEmpty ?? true) ? nil : rawOverrideIp
-                isOverridePeerIpReachable = await tcpProbe(overridePeerIp)
+                // A fallback probe can change the gateway port. Keep the verified direct route intact.
+                isOverridePeerIpReachable = isWifiDirectReachable ? false : await tcpProbe(overridePeerIp)
                 if isOverridePeerIpReachable, let overrideIp = overridePeerIp {
                     effectivePeerIp = overrideIp
                     isEffectivePeerReachable = true

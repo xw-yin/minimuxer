@@ -142,11 +142,12 @@ extension DeviceGatewayError {
         (code == .connectionFailed || code == .noConnection) && !isVPNDrop
     }
 
-    func asMinimuxerError(protocol activeProtocol: PairingProtocol, catchAll: (String) -> MinimuxerError) -> MinimuxerError {
+    func asMinimuxerError(protocol activeProtocol: PairingProtocol, mode: DeviceConnectionMode, catchAll: (String) -> MinimuxerError) -> MinimuxerError {
         if code == .invalidPairingFile {
             return .invalidPairing(protocol: activeProtocol, reason: reason)
         }
         if isVPNDrop {
+            if mode == .wifiDirect { return .notReachable("Wi-Fi 直连模式下设备服务连接中断：\(reason)") }
             return .invalidVPN(reason)
         }
         // Never propagate an empty reason: fall back to the human-readable

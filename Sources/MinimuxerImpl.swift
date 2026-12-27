@@ -167,6 +167,9 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         // the legacy connection-mode checks below.
         let transportDecision = await configureRefreshTransport()
         if transportDecision.transport == .unavailable {
+            if earlyConnectionMode == .wifiDirect {
+                return .failure(.invalidPairing(protocol: gateway.pairingFileType, reason: transportDecision.reason))
+            }
             return .failure(.invalidVPN(transportDecision.reason))
         }
         if transportDecision.transport == .coreDevice {
@@ -223,7 +226,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                     return .failure(.noDevice("VPN tunnel iface is up but tunnel peer IP is not yet reachable — VPN may not be routing device traffic correctly. Cause: \(error.localizedDescription)"))
                 case .wifiDirect:
                     debugLog("[minimuxer] minimuxer not ready: wifi-direct and loopback fallback both unreachable")
-                    return .failure(.noDevice("Wi-Fi direct unreachable and no loopback tunnel peer available — connect to Wi-Fi or enable the loopback VPN. Cause: \(error.localizedDescription)"))
+                    return .failure(.noDevice("Wi-Fi 直连未找到可用的设备服务，请检查无线局域网、本地网络权限和配对端口。 \(error.localizedDescription)"))
                 case .remoteServer:
                     debugLog("[minimuxer] minimuxer not ready: remote endpoint IP is not configured or reachable")
                     return .failure(.noDevice("Remote endpoint IP is not configured or reachable. Cause: \(error.localizedDescription)"))
@@ -285,7 +288,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                 try await action()
             }
         } catch let err as DeviceGatewayError {
-            throw err.asMinimuxerError(protocol: activeProtocol, catchAll: catchAll)
+            throw err.asMinimuxerError(protocol: activeProtocol, mode: await getConnectionMode(), catchAll: catchAll)
         } catch {
             throw (error as? MinimuxerError) ?? catchAll("\(error)")
         }
