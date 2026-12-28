@@ -45,6 +45,8 @@ actor DeviceConnectionManager {
     var effectivePeerIsWifiDirect = false
 
     private var failedDirectPeers: [String: Date] = [:]
+    private var lockdowndForwarder: LockdowndForwarder?
+    private(set) var directChannel: String?
 
     func rejectDirectPeer(_ ip: String) -> Bool {
         guard getPreferredConnectionMode() == .wifiDirect, gateway.pairingFileType == .rppairing,
@@ -210,8 +212,12 @@ actor DeviceConnectionManager {
 
                 let candidates = Self.wifiDirectCandidates(from: interfacesCache)
                 directCandidateCount = candidates.count
-                debugLog("[minimuxer] wifi-direct: local candidates=\(candidates.count) servicePort=\(gateway.servicePort)")
-                wifiDirectIp = await firstReachable(eligibleDirectPeers(candidates))
+                debugLog("[minimuxer] wifi-direct: local candidates=\(candidates.count) servicePort=\(gateway.servicePort) pairing=\(gateway.pairingFileType)")
+                if gateway.pairingFileType == .lockdown {
+                    wifiDirectIp = resolveLockdowndDirect(candidates: candidates)
+                } else {
+                    wifiDirectIp = await firstReachable(eligibleDirectPeers(candidates))
+                }
                 isWifiDirectReachable = wifiDirectIp != nil
 
                 if isWifiDirectReachable, let directIp = wifiDirectIp {
@@ -262,6 +268,8 @@ actor DeviceConnectionManager {
                 connectionConfigCache?.setTunnelPeerReachable(isEffectivePeerReachable)
                 connectionConfigCache?.setOverrideTunnelPeerReachable(isOverridePeerIpReachable)
                 connectionConfigCache?.setRemoteReachable(false)
+                if !effectivePeerIsWifiDirect { directChannel = isEffectivePeerReachable ? "回环隧道（utun）" : nil }
+                connectionConfigCache?.setDirectChannel?(directChannel)
 
                 debugLog("""
                 [minimuxer] [iface] refresh - wifi-direct experiment
@@ -302,6 +310,42 @@ actor DeviceConnectionManager {
                 """)
                 return true
         }
+    }
+
+    /// Lockdownd direct: plain self-connect first (services then connect
+    /// plainly too), else lo0-bound mapped dial via local forwarder.
+    /// Returns effective endpoint IP, or nil to fall back to utun.
+    private func resolveLockdowndDirect(candidates: [String]) -> String? {
+        let v4 = candidates.filter { !$0.contains(":") && !$0.hasPrefix("127.") && !$0.hasPrefix("169.254.") }
+        for ip in v4 {
+            if NetworkUtils.testTCP(ip: ip, port: MinimuxerConstants.lockdowndPort, timeoutMs: deviceProbeTimeout) {
+                debugLog("[minimuxer] lockdownd-direct: plain connect \(ip):62078 reachable")
+                gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
+                directChannel = "lockdownd 直连（\(ip)）"
+                return ip
+            }
+            debugLog("[minimuxer] lockdownd-direct: plain connect \(ip):62078 unreachable, trying lo0-bound dial")
+        }
+        for ip in v4 {
+            let err = LockdowndDirect.probe(sourceV4: ip, port: MinimuxerConstants.lockdowndPort,
+                                            timeoutMs: max(deviceProbeTimeout, 1000))
+            guard err == 0 else { continue }
+            if lockdowndForwarder?.sourceV4 != ip {
+                lockdowndForwarder?.stop()
+                lockdowndForwarder = LockdowndForwarder(sourceV4: ip)
+            }
+            guard let forwarder = lockdowndForwarder, forwarder.start() else {
+                debugLog("[minimuxer] lockdownd-direct: forwarder failed to start")
+                continue
+            }
+            gateway.setPort(forwarder.port, for: .lockdown)
+            directChannel = "lockdownd 直连转发（源 \(ip)，探活 ok）"
+            return "127.0.0.1"
+        }
+        directChannel = nil
+        gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
+        debugLog("[minimuxer] lockdownd-direct: all candidates failed, falling back to loopback tunnel")
+        return nil
     }
 
     struct CandidatePeer: Equatable, Sendable {

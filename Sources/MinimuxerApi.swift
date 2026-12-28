@@ -55,6 +55,7 @@ public struct ConnectionConfigBinding: Sendable {
     public let getOverrideTunnelPeerIp: @Sendable () -> String
     public let getRemoteServerIp: @Sendable () -> String
     public let resolveServicePort: (@Sendable (ServicePort) async -> ServicePort)?
+    public let setDirectChannel: (@Sendable (String?) -> Void)?
 
     public init(
         setTunnelIfaceIp: @escaping @Sendable (String?) -> Void,
@@ -69,7 +70,8 @@ public struct ConnectionConfigBinding: Sendable {
         getConnectionMode: @escaping @Sendable () -> DeviceConnectionMode,
         resolveServicePort: (@Sendable (ServicePort) async -> ServicePort)? = { servicePort in
             ServicePort(protocolType: servicePort.protocolType, port: servicePort.protocolType.defaultPort)
-        }
+        },
+        setDirectChannel: (@Sendable (String?) -> Void)? = nil
     ) {
         self.setTunnelIfaceIp = setTunnelIfaceIp
         self.setTunnelPeerIp = setTunnelPeerIp
@@ -82,6 +84,7 @@ public struct ConnectionConfigBinding: Sendable {
         self.setOverrideTunnelPeerReachable = setOverrideTunnelPeerReachable
         self.getConnectionMode = getConnectionMode
         self.resolveServicePort = resolveServicePort
+        self.setDirectChannel = setDirectChannel
     }
 }
 

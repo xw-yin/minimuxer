@@ -33,6 +33,11 @@ public enum RefreshTransportPolicy {
             return .init(transport: .unavailable, reason: "Local VPN requires a reachable utun route; IPSec alone is not an upstream local-VPN route")
         }
         if modernOS {
+            // wifiDirect + classic lockdown record: lockdownd direct dial
+            // (refresh/install only; JIT still needs RSD over loopback).
+            if mode == .wifiDirect && pairing == .lockdown {
+                return .init(transport: .lockdownLegacy, reason: "Lockdownd direct over Wi-Fi (no loopback); JIT requires RSD/loopback")
+            }
             guard pairing == .rppairing else {
                 return .init(transport: .unavailable, reason: "iOS 17.0+ requires Remote Pairing (rppairing); Lockdown is not supported on iOS 17+")
             }
