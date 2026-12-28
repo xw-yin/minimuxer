@@ -36,6 +36,7 @@ actor DeviceConnectionManager {
     // EXPERIMENT wifi-direct params: effective peer is either the device's own
     // Wi-Fi LAN address (direct, no loopback VPN) or, when that probe fails,
     // the loopback tunnel peer resolved exactly like .localVPN mode.
+    private var lastDirectDisplay: DirectDisplay?
     var wifiDirectIp: String?
     private(set) var directCandidateCount = 0
     var isWifiDirectReachable = false
@@ -205,9 +206,6 @@ actor DeviceConnectionManager {
                 // .localVPN tunnel-peer resolution when direct is unreachable
                 // (cellular, AP isolation, daemon not listening on en0, ...).
                 // needs proper testing on device
-                let lastEffectivePeer = effectivePeerIp
-                let lastEffectiveReachable = isEffectivePeerReachable
-                let lastEffectiveIsDirect = effectivePeerIsWifiDirect
                 interfacesCache = NetworkIfaceScanner.scan(quiet: quietScan)
 
                 let candidates = Self.wifiDirectCandidates(from: interfacesCache)
@@ -246,19 +244,21 @@ actor DeviceConnectionManager {
                     effectivePeerIsWifiDirect = false
                 }
 
-                if lastConnectionMode == connectionMode &&
-                    lastEffectivePeer == effectivePeerIp &&
-                    lastEffectiveReachable == isEffectivePeerReachable &&
-                    lastEffectiveIsDirect == effectivePeerIsWifiDirect
-                {
-                    debugLog("[minimuxer] [iface] wifi-direct: no effective peer change, skipping refresh")
+                let display = DirectDisplay(
+                    candidates: candidates, peer: effectivePeerIp, viaDirect: effectivePeerIsWifiDirect,
+                    tunnel: vpnIface?.interfaceAddresses.v4.first, peerMask: derivedPeerSubnetMask,
+                    overrideReachable: isOverridePeerIpReachable
+                )
+                if lastConnectionMode == connectionMode && lastDirectDisplay == display {
+                    debugLog("[minimuxer] [iface] wifi-direct: unchanged addresses and route")
                     return false
                 }
+                lastDirectDisplay = display
 
-                connectionConfigCache?.setTunnelIfaceIp(effectivePeerIsWifiDirect ? wifiDirectIp : vpnIface?.interfaceAddresses.v4.first?.host)
-                connectionConfigCache?.setTunnelIfaceSubnetMask(effectivePeerIsWifiDirect ? nil : vpnIface?.interfaceAddresses.v4.first?.mask)
+                connectionConfigCache?.setTunnelIfaceIp(display.host)
+                connectionConfigCache?.setTunnelIfaceSubnetMask(display.mask)
                 connectionConfigCache?.setTunnelPeerIp(effectivePeerIp)
-                connectionConfigCache?.setTunnelPeerSubnetMask(effectivePeerIsWifiDirect ? nil : derivedPeerSubnetMask)
+                connectionConfigCache?.setTunnelPeerSubnetMask(display.peerMask)
                 connectionConfigCache?.setTunnelPeerReachable(isEffectivePeerReachable)
                 connectionConfigCache?.setOverrideTunnelPeerReachable(isOverridePeerIpReachable)
                 connectionConfigCache?.setRemoteReachable(false)
@@ -313,10 +313,8 @@ actor DeviceConnectionManager {
     static func resolveCandidateTunnels(from interfaces: Set<NetInfo>) -> [TunnelNetInfo] {
         interfaces
             .compactMap { $0 as? TunnelNetInfo }
-            .filter { 
-                $0.tunnelType == .utun && 
-                !$0.interfaceAddresses.v4.isEmpty && $0.interfaceAddresses.v6.isEmpty 
-            }
+            // A dual-stack tunnel still carries IPv4 routes.
+            .filter { $0.tunnelType == .utun && $0.isUp && !$0.interfaceAddresses.v4.isEmpty }
             .sorted { $0.name < $1.name }
     }
 
@@ -348,6 +346,23 @@ actor DeviceConnectionManager {
             for ip in v4 + v6 where seen.insert(ip).inserted { result.append(ip) }
         }
         return result
+    }
+
+    // A failed probe must not erase the current interface or promote it to a live endpoint.
+    private struct DirectDisplay: Equatable {
+        let host, mask, peer, peerMask: String?
+        let viaDirect, overrideReachable: Bool
+
+        init(candidates: [String], peer: String?, viaDirect: Bool, tunnel: IPv4Info?,
+             peerMask: String?, overrideReachable: Bool) {
+            self.peer = peer
+            self.viaDirect = viaDirect
+            self.overrideReachable = overrideReachable
+            let usingTunnel = peer != nil && !viaDirect
+            host = usingTunnel ? tunnel?.host : (peer ?? candidates.first)
+            mask = usingTunnel ? tunnel?.mask : nil
+            self.peerMask = usingTunnel && !overrideReachable ? peerMask : nil
+        }
     }
 
     private func resolveLocalVPNTunnel(from interfaces: Set<NetInfo>) async -> (tunnel: TunnelNetInfo?, candidatePeer: CandidatePeer?, isReachable: Bool) {
