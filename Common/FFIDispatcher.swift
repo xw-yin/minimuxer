@@ -12,9 +12,8 @@ import Foundation
  Offloads synchronous blocking C-FFI / kernel operations to a dedicated GCD queue,
  immediately suspending the Swift task to prevent thread pool starvation.
 
- IdeviceGateway owns shared adapter and handshake handles. Every operation touching
- those handles must be serialized so one request cannot invalidate a connection
- while another request is still using it.
+ Device gateways own shared adapter and handshake handles. Serialize operations
+ touching those handles so one request cannot invalidate an in-flight connection.
  */
 private let ffiDispatchQueue = DispatchQueue(
     label: "com.sidestore.minimuxer.idevice-ffi",
@@ -22,8 +21,19 @@ private let ffiDispatchQueue = DispatchQueue(
     autoreleaseFrequency: .workItem
 )
 
+/// Synchronous variant of withFFIDispatch for non-async callers such as
+/// protocol property getters. Blocks the calling thread until the FFI serial
+/// queue runs the body. Must never be called from within a withFFIDispatch
+/// body: the queue is serial and that would deadlock.
 @inline(__always)
-internal func withFFIDispatch<T: Sendable>(
+public func withFFIDispatchSync<T: Sendable>(
+    _ body: @escaping @Sendable () throws -> T
+) rethrows -> T {
+    try ffiDispatchQueue.sync(execute: body)
+}
+
+@inline(__always)
+public func withFFIDispatch<T: Sendable>(
     _ body: @escaping @Sendable () throws -> T
 ) async throws -> T {
     try await withCheckedThrowingContinuation { continuation in
@@ -42,8 +52,7 @@ internal func withFFIDispatch<T: Sendable>(
 // thread checker doesn't complain inversion of priority (ex: if caller was Task instantiated from MainThread,
 // then it is of .userInitiated priority by default, but our rust tokio threads are at .background priority
 //
-@inline(__always)
-internal func matchingPriority<T: Sendable>(
+public func matchingPriority<T: Sendable>(
     priority: TaskPriority = .medium,
     _ body: @escaping @Sendable () async throws -> T
 ) async throws -> T {

@@ -1,5 +1,5 @@
 //
-//  Minimuxer.swift
+//  self.swift
 //  Minimuxer
 //
 //  Created by Magesh K on 4/7/26.
@@ -8,6 +8,9 @@
 
 import Foundation
 import Combine
+import ZIPFoundation
+internal import DeviceGatewayAPI
+internal import MinimuxerCommon
 
 private enum MinimuxerStatus{
     case started, inprogress, stopped
@@ -19,11 +22,62 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         statusSubject.eraseToAnyPublisher()
     }
 
+    let deviceProvider: DeviceProvider
+    var gateway: any DeviceGatewayAPI {
+        deviceProvider.gateway
+    }
+    let network: NetworkObserverService
+    let emproxy: any EMProxyAPI
+    let wirelessPair: any WirelessPairAPI
+    let mounter: Mounter
+    let proxyServer: UsbmuxdProxyServer
+    let endpoint: DeviceEndpoint
+    let connectionManager: DeviceConnectionManager
+    let heartbeat: HeartbeatService
+    
+    var activeProtocol: PairingProtocol {
+        gateway.pairingFileType
+    }
+
+    init(
+        deviceProvider: DeviceProvider,
+        network: NetworkObserverService,
+        emproxy: any EMProxyAPI,
+        wirelessPair: any WirelessPairAPI,
+        mounter: Mounter,
+        proxyServer: UsbmuxdProxyServer,
+        endpoint: DeviceEndpoint,
+        connectionManager: DeviceConnectionManager,
+        heartbeat: HeartbeatService
+    ) {
+        self.deviceProvider = deviceProvider
+        self.network = network
+        self.emproxy = emproxy
+        self.wirelessPair = wirelessPair
+        self.mounter = mounter
+        self.proxyServer = proxyServer
+        self.endpoint = endpoint
+        self.connectionManager = connectionManager
+        self.heartbeat = heartbeat
+
+        self.network.onNetworkChanged = { [weak self] in
+            guard let self = self else { return }
+            if self.gateway.hasActiveTransportBatch {
+                verboseLog("[minimuxer] [net] skipping status check during active transport batch")
+                return
+            }
+            let readyResult = await self.isReady()
+            debugLog("[minimuxer] [net] publishing status update to subscribers")
+            self.statusSubject.send(readyResult)
+        }
+    }
+
     private actor State {
         var status: MinimuxerStatus = .stopped
         var mountTask: Task<Bool, Error>? = nil
         var mountGeneration: UInt = 0
         var lastDocsPath: String? = nil
+        var preferredProtocol: PairingProtocol? = nil
         
         func with<T>(_ body: (isolated State) throws -> T) rethrows -> T {
             try body(self)
@@ -31,16 +85,12 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
     private let state = State()
     
-    var isrppairing: Bool { IdeviceGateway.shared.isRPPairing }
+    var pairingFileType: PairingProtocol { self.gateway.pairingFileType }
     
-    var isLoggingEnabled = true
+    var isLoggingEnabled: Bool { MinimuxerLogging.isLoggingEnabled }
     
     var isPairingFileLoaded: Bool {
-        return getPairingFileType() != .unknown
-    }
-    
-    func getPairingFileType() -> PairingProtocol {
-        return IdeviceGateway.shared.getPairingFileType()
+        return pairingFileType != .unknown
     }
 
 
@@ -49,14 +99,39 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
     
     func getConnectionMode() async -> DeviceConnectionMode {
-        await NetworkIfaceScanner.shared.getPreferredConnectionMode()
+        await self.connectionManager.getPreferredConnectionMode()
     }
-    
+
     func bindConnectionConfig(_ binding: ConnectionConfigBinding) async {
-        await NetworkIfaceScanner.shared.bindConnectionConfig(binding)
+        await self.connectionManager.bindConnectionConfig(binding)
+        await self.network.refreshEndpoint()
     }
     
-    func isReady() async -> Result<Bool, MinimuxerError> {
+    @discardableResult
+    private func configureRefreshTransport() async -> RefreshTransportDecision {
+        let modernOS: Bool
+        if #available(iOS 17.0, *) { modernOS = true } else { modernOS = false }
+        let mode = await getConnectionMode()
+        let utun = network.isUTunAvailable
+        let ipsec = network.isIKEv2IPSecAvailable
+        let decision = RefreshTransportPolicy.select(
+            modernOS: modernOS, mode: mode, pairing: gateway.pairingFileType,
+            utun: utun, ipsec: ipsec, coreDeviceSupported: gateway.supportsCoreDeviceTransport)
+        let shouldEnableCoreDevice = (decision.transport == .coreDevice) || (gateway.hasActiveTransportBatch && gateway.coreDeviceTransportEnabled)
+        gateway.configureCoreDeviceTransport(shouldEnableCoreDevice)
+        // Interface presence cannot establish the identity of the App Store VPN.
+        debugLog("[SIDESTORE_COREDEVICE] TRANSPORT_SELECTION os_version=\(ProcessInfo.processInfo.operatingSystemVersionString) pairing_mode=\(gateway.pairingFileType) localdevvpn_detected=unverified utun_detected=\(utun) ipsec_interface_detected=\(ipsec) selected_transport=\(decision.transport.rawValue) reason=\(decision.reason)")
+        return decision
+    }
+
+    func beginTransportBatch() async {
+        await gateway.beginTransportBatch()
+        await configureRefreshTransport()
+    }
+
+    func endTransportBatch() async { await gateway.endTransportBatch() }
+
+    func isReady(withNetworkCheck: Bool, withDDIMountCheck: Bool) async -> Result<Bool, MinimuxerError> {
         if !isPairingFileLoaded {
             debugLog("[minimuxer] minimuxer not ready: pairing file not loaded")
             return .failure(.pairingNotLoaded("No valid pairing file has been loaded"))
@@ -68,19 +143,44 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             return .failure(.notStarted("Minimuxer has not been started"))
         }
 
+        // EXPERIMENT wifiDirect: reachability is decided by the endpoint
+        // probe below (direct LAN address or loopback fallback), so neither
+        // the Wi-Fi-satisfied check nor a utun interface is required upfront;
+        // this is what lets cellular fall back to the loopback tunnel.
+        let earlyConnectionMode = await getConnectionMode()
+        if earlyConnectionMode == .wifiDirect {
+            await self.network.refreshEndpoint()
+        }
+
         // check connection status first
-        if !(Minimuxer.network.isWifiSatisfied /* ||
-                Minimuxer.network.isWiredSatisfied ||
-                Minimuxer.network.isUsbSatisfied   ||
-                Minimuxer.network.isBridgeSatisfied */
+        if withNetworkCheck && earlyConnectionMode != .wifiDirect && !(
+            self.network.isWifiSatisfied   /* ||
+            self.network.isWiredSatisfied     ||
+            self.network.isUsbSatisfied       ||
+            self.network.isBridgeSatisfied */
         ){
             debugLog("[minimuxer] minimuxer not ready: no network connection")
             return .failure(.noConnection("No wifi interface satisfied"))
         }
 
+        // CoreDevice transport selection: consult RefreshTransportPolicy before
+        // the legacy connection-mode checks below.
+        let transportDecision = await configureRefreshTransport()
+        if transportDecision.transport == .unavailable {
+            if earlyConnectionMode == .wifiDirect {
+                return .failure(.invalidPairing(protocol: gateway.pairingFileType, reason: transportDecision.reason))
+            }
+            return .failure(.invalidVPN(transportDecision.reason))
+        }
+        if transportDecision.transport == .coreDevice {
+            verboseLog("[SIDESTORE_COREDEVICE] LOCALVPN_UTUN_ACCEPTED transport=lockdown-coredevice")
+            // Network-change UI checks must not start CoreDevice/signing work.
+            if !gateway.hasActiveTransportBatch { return .success(false) }
+        }
+
         // check connection mode
         let connectionMode = await getConnectionMode()
-        let net = Minimuxer.network
+        let net = self.network
 
         switch connectionMode {
             case .notConfigured:
@@ -93,20 +193,23 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                     return .failure(.noVPN("No utun interface detected — LocalDevVPN is not connected"))
                 }
 
-                // check iKEv2 too if in lockdown mode and ios >= 26.4
-                if !isrppairing && !net.isIKEv2IPSecAvailable {
-                    if #available(iOS 26.4, *) {
-                        debugLog("[minimuxer] minimuxer not ready: no ipsec interface (required for lockdown on iOS 26.4+)")
-                        return .failure(.invalidVPN("utun is present but no ipsec/IKEv2 interface found — LocalDevVPN may not support the lockdown protocol on iOS 26.4+"))
-                    }
+                // The CoreDevice Lockdown path uses the LocalDevVPN utun directly.
+                // An additional IKEv2/IPsec interface is not required by this build.
+                if self.gateway.pairingFileType != .rppairing {
+                    verboseLog("[SIDESTORE_COREDEVICE] LOCALVPN_UTUN_ACCEPTED transport=lockdown-coredevice")
                 }
+
+            case .wifiDirect:
+                // No utun requirement: direct LAN route preferred, loopback
+                // tunnel peer is only a fallback (see DeviceConnectionManager).
+                break
 
             case .remoteServer:
                 break
         }
 
         // check if pairing file is loaded
-        let pairingType = getPairingFileType()
+        let pairingType = pairingFileType
         if pairingType == .unknown {
             debugLog("[minimuxer] minimuxer not ready: no valid pairing file loaded")
             return .failure(.pairingNotLoaded("No valid pairing file has been loaded in Minimuxer"))
@@ -115,85 +218,100 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         // then check if device is ready
         let deviceIp: String
         do {
-            deviceIp = try await DeviceEndpoint.shared.ip()
+            deviceIp = try await self.endpoint.ip()
         } catch {
             switch connectionMode {
-            case .localVPN:
-                debugLog("[minimuxer] minimuxer not ready: tunnel peer IP not available despite tunnel iface being present")
-                return .failure(.noDevice("VPN tunnel iface is up but tunnel peer IP is not yet reachable — VPN may not be routing device traffic correctly. Cause: \(error.localizedDescription)"))
-            case .remoteServer:
-                debugLog("[minimuxer] minimuxer not ready: remote endpoint IP is not configured or reachable")
-                return .failure(.noDevice("Remote endpoint IP is not configured or reachable. Cause: \(error.localizedDescription)"))
-            case .notConfigured:
-                return .failure(connectionNotConfiguredError())
+                case .localVPN:
+                    debugLog("[minimuxer] minimuxer not ready: tunnel peer IP not available despite tunnel iface being present")
+                    return .failure(.noDevice("VPN tunnel iface is up but tunnel peer IP is not yet reachable — VPN may not be routing device traffic correctly. Cause: \(error.localizedDescription)"))
+                case .wifiDirect:
+                    debugLog("[minimuxer] minimuxer not ready: wifi-direct and loopback fallback both unreachable")
+                    let count = await connectionManager.directCandidateCount
+                    if count == 0 {
+                        return .failure(.noDevice("未找到可用的本机网络地址，请检查 Wi-Fi 是否已连接并分配地址。"))
+                    }
+                    return .failure(.noDevice("直连未建立，已检查 \(count) 个本机地址，当前设备服务端口为 \(gateway.servicePort)。请检查本地网络权限和配对端口。"))
+                case .remoteServer:
+                    debugLog("[minimuxer] minimuxer not ready: remote endpoint IP is not configured or reachable")
+                    return .failure(.noDevice("Remote endpoint IP is not configured or reachable. Cause: \(error.localizedDescription)"))
+                case .notConfigured:
+                    return .failure(connectionNotConfiguredError())
             }
         }
         
         let peerReachable = testDeviceConnection(ifaddr: deviceIp)
         if !peerReachable {
             switch connectionMode {
-            case .localVPN:
-                debugLog("[minimuxer] minimuxer not ready: failed to connect to tunnel peer IP")
-                return .failure(.invalidVPN("VPN tunnel iface is up and tunnel peer IP \(deviceIp) is known, but TCP port poll failed — device may be unreachable on this interface"))
-            case .remoteServer:
-                debugLog("[minimuxer] minimuxer not ready: failed to connect to remote endpoint IP \(deviceIp)")
-                return .failure(.notReachable("Remote endpoint \(deviceIp) is configured, but TCP port poll failed — target device is unreachable"))
-            case .notConfigured:
-                return .failure(connectionNotConfiguredError())
+                case .localVPN:
+                    debugLog("[minimuxer] minimuxer not ready: failed to connect to tunnel peer IP")
+                    return .failure(.invalidVPN("VPN tunnel iface is up and tunnel peer IP \(deviceIp) is known, but TCP port poll failed — device may be unreachable on this interface"))
+                case .wifiDirect:
+                    debugLog("[minimuxer] minimuxer not ready: failed to connect to wifi-direct effective peer IP")
+                    return .failure(.notReachable("Wi-Fi direct effective peer \(deviceIp) is known, but TCP port poll failed — device service may not listen on the LAN interface"))
+                case .remoteServer:
+                    debugLog("[minimuxer] minimuxer not ready: failed to connect to remote endpoint IP \(deviceIp)")
+                    return .failure(.notReachable("Remote endpoint \(deviceIp) is configured, but TCP port poll failed — target device is unreachable"))
+                case .notConfigured:
+                    return .failure(connectionNotConfiguredError())
             }
         }
 
-
-        if isrppairing {
-            return .success(true)
-        }
-
-        let activeProtocol: PairingProtocol = .lockdown
-
-        let deviceUDID: String?
+        let deviceUDID: String
         do {
-            deviceUDID = try await runIdeviceCheckingVPN("while fetching device UDID", fallback: nil) {
-                try await fetchUDID()
-            }
-        } catch let err as MinimuxerError {
-            return .failure(err)
+            deviceUDID = try await fetchUDID()
+        } catch {
+            return .failure(error)
         }
 
         verboseLog(
-            "minimuxer status (usbmuxd): " +
-            "deviceUDID=\(deviceUDID ?? "nil") " +
-            "started=\(MuxerService.shared.isListening) "
+            "minimuxer status (.\(activeProtocol)): " +
+            "deviceUDID=\(deviceUDID) " +
+            "started=\(self.proxyServer.isListening) "
         )
-        guard deviceUDID != nil else {
-            return .failure(.invalidPairing(protocol: activeProtocol, reason: "Lockdown UDID not found"))
-        }
-        guard MuxerService.shared.isListening else {
+
+        if self.gateway.requiresUsbmuxd && !self.proxyServer.isListening {
             return .failure(.muxerNotListening("Usbmuxd fake server is not listening"))
         }
+
+        if withDDIMountCheck {
+            do {
+                let isMounted = try await isDDIMounted()
+                verboseLog("minimuxer status (.\(activeProtocol)): dmg=\(isMounted) started=\(self.proxyServer.isListening)")
+                return .success(isMounted)
+            } catch {
+                return .failure(error)
+            }
+        }
+
         return .success(true)
     } 
 
-    @inline(__always)
-    private func runIdeviceCheckingVPN<T>(_ context: String, fallback: T, action: () async throws -> T) async throws(MinimuxerError) -> T {
+    private func runWithChecks<T: Sendable>(_ context: String, catchAll: @escaping (String) -> MinimuxerError, action: @escaping @Sendable () async throws -> T) async throws(MinimuxerError) -> T {
         do {
-            return try await action()
-        } catch let err as IdeviceGatewayError {
-            if case .connectionFailed(let reason) = err,
-               reason.lowercased().contains("broken pipe") || reason.lowercased().contains("brokenpipe") {
-                throw MinimuxerError.noVPN("VPN tunnel connection severed \(context). Cause: \(reason)")
+            return try await matchingPriority {
+                try await action()
             }
-            return fallback
+        } catch let err as DeviceGatewayError {
+            throw err.asMinimuxerError(protocol: activeProtocol, mode: await getConnectionMode(), catchAll: catchAll)
         } catch {
-            return fallback
+            throw (error as? MinimuxerError) ?? catchAll("\(error)")
         }
     }
 
     func setLogging(_ enabled: Bool) {
-        self.isLoggingEnabled = enabled
-        IdeviceGateway.shared.setLogging(enabled)
+        MinimuxerLogging.setLogging(enabled)
+        self.gateway.setLogging(enabled)
+    }
+
+    public var deviceProbeTimeout: Int {
+        self.connectionManager.deviceProbeTimeout
+    }
+
+    func setDeviceProbeTimeout(_ timeoutMs: Int) {
+        self.connectionManager.deviceProbeTimeout = timeoutMs
     }
     
-    func retargetUsbmuxdAddr() {
+    private func retargetUsbmuxdAddr() {
         verboseLog("[minimuxer] unsetenv(USBMUXD_SOCKET_ADDRESS)")
         unsetenv(MinimuxerConstants.usbmuxdEnvKey)
         verboseLog("[minimuxer] setenv(USBMUXD_SOCKET_ADDRESS, \(MinimuxerConstants.usbmuxdSocket))")
@@ -203,141 +321,129 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
     
     private func connectionNotConfiguredError() -> MinimuxerError{
-        let modes: [DeviceConnectionMode] = [.localVPN, .remoteServer]
+        let modes: [DeviceConnectionMode] = [.localVPN, .wifiDirect, .remoteServer]
         debugLog("[minimuxer] minimuxer not ready: connection mode not configured. Supported modes: \(modes)")
         return MinimuxerError.connectionModeNotConfigured("Connection mode not configured. Supported modes: \(modes)")
     }
     
     
-    private func restartMuxerServer() async throws {
-        guard !isrppairing else { return }
-        // restartMuxerServer only applies to the lockdown protocol path
-        guard let pairingDict = IdeviceGateway.shared.pairingDataDict else {
+    private func restartMuxerServer() async throws(MinimuxerError) {
+        guard self.gateway.requiresUsbmuxd else { return }
+        guard let pairingDict = self.gateway.pairingDataDict else {
             debugLog("[minimuxer] ERROR: Pairing DICT missing...ignoring restart MuxerServer")
-            throw MinimuxerError.invalidPairing(protocol: .lockdown, reason: "Pairing dictionary is missing in gateway")
+            throw MinimuxerError.pairingNotLoaded("Pairing dictionary is missing in gateway")
         }
         verboseLog("[minimuxer] loaded pairing file keys: \(pairingDict.keys)")
 
         guard let deviceUDID = pairingDict["UDID"] as? String else {
             debugLog("[minimuxer] ERROR: Pairing file missing UDID")
-            throw MinimuxerError.invalidPairing(protocol: .lockdown, reason: "Pairing file is missing UDID value")
+            throw MinimuxerError.invalidPairing(protocol: activeProtocol, reason: "Pairing file is missing UDID value")
         }
 
         // restart muxer
-        await MuxerService.shared.stop()
-        try await MuxerService.shared.start(udid: deviceUDID)
+        await self.proxyServer.stop()
+        do {
+            try await self.proxyServer.start(udid: deviceUDID)
+        } catch {
+            throw (error as? MinimuxerError) ?? MinimuxerError.connect("\(error)")
+        }
     }
     
     
     
-    func start(pairingFile: String, mountPath: String) async throws {
+    func start(pairingFile: String, mountPath: String, preferred: PairingProtocol?) async throws(MinimuxerError) {
         let connectionMode = await getConnectionMode()
         if DeviceConnectionMode.notConfigured == connectionMode {
             throw connectionNotConfiguredError()
         }
-        await Minimuxer.network.start()
+        await self.network.start()
 
         // actor serialization scope
         await state.with{
             $0.status = .inprogress     // mark inprogress
             $0.lastDocsPath = mountPath // record the mountPath
+            $0.preferredProtocol = preferred
         }
-        // let idevice initialize its state and set isRPPairing
-        try await matchingPriority {
-            try await IdeviceGateway.shared.start(pairingFileContent: pairingFile)
+        // let idevice initialize its state
+        try await runWithChecks("while starting gateway", catchAll: { .invalidPairing(protocol: self.activeProtocol, reason: $0) }) {
+            try await self.gateway.start(pairingFileContent: pairingFile, preferred: preferred)
         }
-        // retarget usbmuxd to our fake usbmuxd server (over network)
-        retargetUsbmuxdAddr()
-        // start our fake usbmuxd server for lockdown protocol based clients if required
-        try await restartMuxerServer()
+        if self.gateway.requiresUsbmuxd {
+            await configureRefreshTransport()
+            // retarget usbmuxd to our fake usbmuxd server (over network)
+            retargetUsbmuxdAddr()
+            // start our fake usbmuxd server for clients if required
+            try await restartMuxerServer()
+        }
         
-        // DDI is only required by debug/JIT. Make refresh/install available first.
+        // mark ready!
         await state.with{
             $0.status = .started
         }
-        await prewarmDDI(docsPath: mountPath)
     }
 
-    func stop() async {
+    func stop() async throws(MinimuxerError) {
         // actor serialization scope
-        await state.with { state in
-            state.status = .inprogress
-            state.mountTask?.cancel()
-            state.mountGeneration &+= 1
+        let oldTask = await state.with { state -> Task<Bool, Error>? in
+            state.status = .inprogress  // mark inprogress
+            let task = state.mountTask
+            task?.cancel()              // cancel the task
             state.mountTask = nil
+            return task
         }
-        await MuxerService.shared.stop()
+        _ = await oldTask?.result       // await cancelled mount task completion
+        if self.gateway.requiresUsbmuxd {
+            await self.proxyServer.stop()
+        }
+        try await runWithChecks("while stopping gateway", catchAll: MinimuxerError.close) {
+            try await self.gateway.stop()
+        }
         // mark ready!
         await state.with {
             $0.status = .stopped
         }
     }
     
-    private func restartWith(pairingFile: String, op: String) async throws {
-        let activeProtocol: PairingProtocol = isrppairing ? .rppairing : .lockdown
-        guard let mountPath = await state.lastDocsPath else {
+    private func restartWith(pairingFile: String, op: String) async throws(MinimuxerError) {
+        let (mountPath, preferred) = await state.with { ($0.lastDocsPath, $0.preferredProtocol) }
+        guard let mountPath else {
+            let activeProtocol = self.gateway.pairingFileType
             throw MinimuxerError.mount(protocol: activeProtocol, reason: "start() should be invoked before requesting \(op). cause: lastDocsPath is nil")
         }
-        await stop()
-        try await start(pairingFile: pairingFile, mountPath: mountPath)
+        try await stop()
+        try await start(pairingFile: pairingFile, mountPath: mountPath, preferred: preferred)
     }
 
-    func restart() async throws {
+    func restart() async throws(MinimuxerError) {
         verboseLog("[minimuxer] Restarting services...")
-        let activeProtocol: PairingProtocol = isrppairing ? .rppairing : .lockdown
-        guard let pairingData = IdeviceGateway.shared.pairingFileData,
-              let pairingFile = String(data: pairingData, encoding: .utf8) else {
+        let activeProtocol = self.gateway.pairingFileType
+        guard let pairingData = self.gateway.pairingFileData,
+              let pairingFile = String(data: pairingData, encoding: .utf8) else
+        {
             debugLog("[minimuxer] restart: no existing pairing file — cannot restart")
             throw MinimuxerError.invalidPairing(protocol: activeProtocol, reason: "No existing pairing file found in gateway during restart")
         }
         try await restartWith(pairingFile: pairingFile, op: "restart")
-        await Minimuxer.network.refreshEndpoint()
+        await self.network.refreshEndpoint()
     }
 
-    func reinitializePairingData(pairingFile: String) async throws {
+    func reinitializePairingData(pairingFile: String) async throws(MinimuxerError) {
         verboseLog("[minimuxer] Reinitializing with new pairing file...")
         try await restartWith(pairingFile: pairingFile, op: "reinitializePairingData")
     }
   
-    private func testTCPPort(ip: String, port: UInt16) -> Bool {
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        inet_pton(AF_INET, ip, &addr.sin_addr)
-
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-
-        let flags = fcntl(fd, F_GETFL, 0)
-        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-
-        _ = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-
-        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-        let result = poll(&pfd, 1, 100)
-        return result > 0 && (pfd.revents & Int16(POLLOUT)) != 0
+    func testDeviceConnection(ifaddr: String, timeout: Int) -> Bool {
+        return NetworkUtils.testTCP(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: timeout)
     }
 
-    func testDeviceConnection(ifaddr: String?) -> Bool {
-        guard let ip = ifaddr, !ip.isEmpty else { return false }
-        if testTCPPort(ip: ip, port: MinimuxerConstants.rsdPort) {
-            return true
-        }
-        return testTCPPort(ip: ip, port: MinimuxerConstants.lockdowndPort)
-    }
-
-    private func ensureDDIMounted() async throws {
-        let isMounted = (try? await IdeviceGateway.shared.isDDIMounted()) ?? false
+    private func ensureDDIMounted() async throws(MinimuxerError) {
+        let isMounted = (try? await self.gateway.isDDIMounted()) ?? false
         if isMounted {
             return
         }
-        guard let mountPath = await state.lastDocsPath else {
-            let activeProtocol: PairingProtocol = isrppairing ? .rppairing : .lockdown
+        guard let mountPath = await state.lastDocsPath else
+        {
+            let activeProtocol = self.gateway.pairingFileType
             throw MinimuxerError.mount(protocol: activeProtocol, reason: "DDI mount path not set")
         }
         verboseLog("[minimuxer] DDI not mounted, mounting now before launching debug session...")
@@ -350,43 +456,27 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             await clearDDIMountTask(generation: generation)
         } catch {
             await clearDDIMountTask(generation: generation)
-            throw error
+            throw MinimuxerError.mount(protocol: self.activeProtocol, reason: "DDI mount failed: \(error)")
         }
     }
 
     
     @discardableResult
-    func mountDDI(docsPath: String) async throws -> Bool {
-        let (generation, task) = await makeDDIMountTask(
-            docsPath: docsPath,
-            priority: .medium,
-            replacingExisting: true
-        )
-        do {
-            let result = try await task.value
-            await clearDDIMountTask(generation: generation)
-            return result
-        } catch {
-            await clearDDIMountTask(generation: generation)
-            throw error
-        }
-    }
-
-    private func prewarmDDI(docsPath: String) async {
-        let (generation, task) = await makeDDIMountTask(
-            docsPath: docsPath,
-            priority: .utility
-        )
-        Task { [weak self] in
+    func mountDDI(docsPath: String) async throws(MinimuxerError) -> Bool {
+        try await runWithChecks("while mounting DDI", catchAll: { .mount(protocol: self.activeProtocol, reason: $0) }) {
+            let (generation, task) = await self.makeDDIMountTask(
+                docsPath: docsPath,
+                priority: .medium,
+                replacingExisting: true
+            )
             do {
-                _ = try await task.value
-                verboseLog("[minimuxer] DDI prewarm completed")
-            } catch is CancellationError {
-                verboseLog("[minimuxer] DDI prewarm cancelled")
+                let result = try await task.value
+                await self.clearDDIMountTask(generation: generation)
+                return result
             } catch {
-                debugLog("[minimuxer] WARN: DDI prewarm skipped: \(error.localizedDescription)")
+                await self.clearDDIMountTask(generation: generation)
+                throw error
             }
-            await self?.clearDDIMountTask(generation: generation)
         }
     }
 
@@ -395,7 +485,8 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         priority: TaskPriority,
         replacingExisting: Bool = false
     ) async -> (UInt, Task<Bool, Error>) {
-        await state.with {
+        let mounter = self.mounter
+        return await state.with {
             $0.lastDocsPath = docsPath
             if !replacingExisting, let task = $0.mountTask {
                 return ($0.mountGeneration, task)
@@ -405,7 +496,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
             $0.mountGeneration &+= 1
             let generation = $0.mountGeneration
             let task = Task.detached(priority: priority) {
-                try await Mounter.shared.mount(docsPath: docsPath)
+                try await mounter.mount(docsPath: docsPath)
             }
             $0.mountTask = task
             return (generation, task)
@@ -419,120 +510,142 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         }
     }
 
-    func isDDIMounted() async throws -> Bool {
-        try await matchingPriority{
-            try await IdeviceGateway.shared.isDDIMounted()
+    func isDDIMounted() async throws(MinimuxerError) -> Bool {
+        try await runWithChecks("while checking DDI mount status", catchAll: { .mount(protocol: self.activeProtocol, reason: $0) }) {
+            try await self.gateway.isDDIMounted()
         }
     }
 
-    func fetchUDID() async throws -> String? {
-        try await matchingPriority{
-            try await IdeviceGateway.shared.fetchUDID()
+    func fetchUDID() async throws(MinimuxerError) -> String {
+        // Only retry this read-only preflight. Never replay an install on a new route.
+        var attempted = Set<String>()
+        while true {
+            let peer = try? await endpoint.ip()
+            do {
+                return try await fetchUDIDOnce()
+            } catch {
+                guard case .notReachable = error, !Task.isCancelled, let peer,
+                      attempted.count < 3, attempted.insert(peer).inserted,
+                      await connectionManager.rejectDirectPeer(peer) else { throw error }
+                await network.refreshEndpoint()
+                guard let next = try? await endpoint.ip(), !attempted.contains(next) else { throw error }
+            }
         }
     }
 
-    func yeetAppAfc(bundleId: String, ipaBytes: Data) async throws {
-        try await matchingPriority{
-            try await IdeviceGateway.shared.yeetAppAfc(bundleId: bundleId, ipaBytes: ipaBytes)
+    private func fetchUDIDOnce() async throws(MinimuxerError) -> String {
+        try await runWithChecks("while fetching device UDID", catchAll: MinimuxerError.fetchUDID) {
+            try await self.gateway.fetchUDID()
         }
     }
 
-    func installIpa(bundleId: String) async throws {
-        try await matchingPriority{
-            try await IdeviceGateway.shared.installIpa(bundleId: bundleId)
+    func sendIpaAfc(bundleId: String, ipaBytes: Data) async throws(MinimuxerError) {
+        try await runWithChecks("while sending IPA via AFC", catchAll: MinimuxerError.rwAfc) {
+            try await self.gateway.sendIpaAfc(bundleId: bundleId, ipaBytes: ipaBytes)
         }
     }
 
-    func removeApp(bundleId: String) async throws {
-        try await matchingPriority{
-            try await IdeviceGateway.shared.removeApp(bundleId: bundleId)
+    func sendAppBundleAfc(bundleId: String, appURL: URL) async throws(MinimuxerError) {
+        try await runWithChecks("while sending App Bundle via AFC", catchAll: MinimuxerError.rwAfc) {
+            try await self.gateway.sendAppBundleAfc(bundleId: bundleId, appURL: appURL)
         }
     }
 
-    func wipeContainer(identifier: String) async throws {
-        try await matchingPriority{
-            try await IdeviceGateway.shared.wipeContainer(identifier: identifier)
+    func installIpa(bundleId: String) async throws(MinimuxerError) {
+        try await runWithChecks("while installing IPA", catchAll: MinimuxerError.installApp) {
+            try await self.gateway.installIpa(bundleId: bundleId)
         }
     }
 
-    func debugApp(appId: String) async throws {
-        try await matchingPriority{
+    func installAppBundle(bundleId: String, appName: String) async throws(MinimuxerError) {
+        try await runWithChecks("while installing App Bundle", catchAll: MinimuxerError.installApp) {
+            try await self.gateway.installAppBundle(bundleId: bundleId, appName: appName)
+        }
+    }
+
+    func removeApp(bundleId: String) async throws(MinimuxerError) {
+        try await runWithChecks("while removing App", catchAll: MinimuxerError.uninstallApp) {
+            try await self.gateway.removeApp(bundleId: bundleId)
+        }
+    }
+
+    func wipeContainer(identifier: String) async throws(MinimuxerError) {
+        try await runWithChecks("while wiping container", catchAll: MinimuxerError.uninstallApp) {
+            try await self.gateway.wipeContainer(identifier: identifier)
+        }
+    }
+
+    func debugApp(appId: String) async throws(MinimuxerError) {
+        try await runWithChecks("while debugging App", catchAll: MinimuxerError.createDebug) {
             try await self.ensureDDIMounted()
-            try await IdeviceGateway.shared.debugApp(appId: appId)
+            try await self.gateway.debugApp(appId: appId)
         }
     }
 
-    func attachDebugger(pid: UInt32) async throws {
-        try await matchingPriority{
+    func attachDebugger(pid: UInt32) async throws(MinimuxerError) {
+        try await runWithChecks("while debugging process", catchAll: MinimuxerError.createDebug) {
             try await self.ensureDDIMounted()
-            try await IdeviceGateway.shared.debugProcess(pid: pid)
+            try await self.gateway.debugProcess(pid: pid)
         }
     }
 
-    func installProvisioningProfile(profile: Data) async throws {
-        try await matchingPriority{
-            try await IdeviceGateway.shared.installProvisioningProfile(profile: profile)
+    func installProvisioningProfile(profile: Data) async throws(MinimuxerError) {
+        try await runWithChecks("while installing profile", catchAll: MinimuxerError.profileInstall) {
+            try await self.gateway.installProvisioningProfile(profile: profile)
         }
     }
 
-    func removeProvisioningProfile(id: String) async throws {
-        try await matchingPriority{
-            try await IdeviceGateway.shared.removeProvisioningProfile(id: id)
+    func installProvisioningProfiles(profiles: [Data]) async throws(MinimuxerError) {
+        try await runWithChecks("while installing profiles", catchAll: MinimuxerError.profileInstall) {
+            try await self.gateway.installProvisioningProfiles(profiles: profiles)
         }
     }
 
-    func dumpProfiles(docsPath: String) async throws -> String {
-        try await matchingPriority{
-            try await IdeviceGateway.shared.dumpProfiles(docsPath: docsPath)
+    func removeProvisioningProfile(id: String) async throws(MinimuxerError) {
+        try await runWithChecks("while removing profile", catchAll: MinimuxerError.profileRemove) {
+            try await self.gateway.removeProvisioningProfile(id: id)
         }
     }
 
-    func afcListDirectory(bundleId: String, path: String) async throws -> [String] {
-        try await matchingPriority {
-            try await IdeviceGateway.shared.afcListDirectory(bundleId: bundleId, path: path)
+    func dumpProfiles(docsPath: String, mode: ProfileDumpMode = .zip) async throws(MinimuxerError) -> String {
+        try await runWithChecks("while dumping profiles", catchAll: MinimuxerError.createMisagent) {
+            switch mode {
+                case .raw:
+                    verboseLog("[minimuxer] dumpProfiles(mode: .raw) dumping to: \(docsPath)")
+                    return try await self.gateway.dumpProfiles(docsPath: docsPath)
+                case .zip:
+                    verboseLog("[minimuxer] dumpProfiles(mode: .zip) staging to temporary directory")
+                    let tempDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+                    defer {
+                        verboseLog("[minimuxer] dumpProfiles(mode: .zip) cleaning up temporary directory: \(tempDir.path)")
+                        try? FileManager.default.removeItem(at: tempDir)
+                    }
+
+                    let dumpedPath = try await self.gateway.dumpProfiles(docsPath: tempDir.path)
+                    let zipURL = URL(fileURLWithPath: docsPath).appendingPathComponent("Profiles-\(ISO8601DateFormatter().string(from: Date())).zip")
+                    verboseLog("[minimuxer] dumpProfiles(mode: .zip) compressing \(dumpedPath) -> \(zipURL.path)")
+                    try FileManager.default.zipItem(at: URL(fileURLWithPath: dumpedPath), to: zipURL, shouldKeepParent: false)
+                    verboseLog("[minimuxer] dumpProfiles(mode: .zip) successfully created archive: \(zipURL.path)")
+                    return zipURL.path
+            }
         }
     }
 
-    func afcReadFile(bundleId: String, path: String) async throws -> Data {
-        try await matchingPriority {
-            try await IdeviceGateway.shared.afcReadFile(bundleId: bundleId, path: path)
+    func afcListDirectory(bundleId: String, path: String) async throws(MinimuxerError) -> [String] {
+        try await runWithChecks("while listing AFC directory", catchAll: MinimuxerError.createAfc) {
+            try await self.gateway.afcListDirectory(bundleId: bundleId, path: path)
         }
     }
 
-    func afcGetFileInfo(bundleId: String, path: String) async throws -> (isDirectory: Bool, fileSize: Int64) {
-        try await matchingPriority {
-            try await IdeviceGateway.shared.afcGetFileInfo(bundleId: bundleId, path: path)
+    func afcReadFile(bundleId: String, path: String) async throws(MinimuxerError) -> Data {
+        try await runWithChecks("while reading AFC file", catchAll: MinimuxerError.rwAfc) {
+            try await self.gateway.afcReadFile(bundleId: bundleId, path: path)
         }
     }
-}
 
-private func getTag(level: String) -> String {
-    let formatter = DateFormatter()
-    formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS"
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    let timestamp = formatter.string(from: Date())
-    return "\(timestamp) \(level): "
-}
-
-@inline(__always)
-func debugLog(_ text: @autoclosure () -> String) {
-    let message = text()
-    if !message.isEmpty && message.allSatisfy({ $0 == "\n" || $0 == "\r" }) {
-        print(message, terminator: "")
-    } else {
-        print("\(getTag(level: "[D]"))\(message)")
-    }
-}
-
-
-@inline(__always)
-func verboseLog(_ text: @autoclosure () -> String) {
-    if Minimuxer.shared.isLoggingEnabled {
-        let message = text()
-        if !message.isEmpty && message.allSatisfy({ $0 == "\n" || $0 == "\r" }) {
-            print(message, terminator: "")
-        } else {
-            print("\(getTag(level: "[V]"))\(message)")
+    func afcGetFileInfo(bundleId: String, path: String) async throws(MinimuxerError) -> (isDirectory: Bool, fileSize: Int64) {
+        try await runWithChecks("while getting AFC file info", catchAll: MinimuxerError.createAfc) {
+            try await self.gateway.afcGetFileInfo(bundleId: bundleId, path: path)
         }
     }
 }

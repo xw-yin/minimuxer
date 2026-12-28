@@ -7,9 +7,24 @@
 //
 
 import Foundation
-// import RustBridge
+internal import MinimuxerCommon
+internal import DeviceGatewayAPI
 
 final internal class HeartbeatService {
+    let deviceProvider: DeviceProvider
+    var gateway: any DeviceGatewayAPI {
+        deviceProvider.gateway
+    }
+    let proxyServer: UsbmuxdProxyServer
+    let endpoint: DeviceEndpoint
+
+    private let sleepNs: UInt64 = MinimuxerConstants.heartbeatInterval * 1_000_000
+
+    init(deviceProvider: DeviceProvider, proxyServer: UsbmuxdProxyServer, endpoint: DeviceEndpoint) {
+        self.deviceProvider = deviceProvider
+        self.proxyServer = proxyServer
+        self.endpoint = endpoint
+    }
     
     private actor MutableState {
         var running = false
@@ -35,37 +50,45 @@ final internal class HeartbeatService {
         }
     }
 
-    private static let state = MutableState()
-    private static var lastErrorDescription: String?
+    private let state = MutableState()
+    private var lastErrorDescription: String?
 
-    static var lastBeatSuccessful = false
+    var lastBeatSuccessful = false
 
-    /// Start the heartbeat loop. Safe to call multiple times — ignored if a task is already active.
-    static func start() async {
+    // Start the heartbeat loop. ignored if a task is already active.
+    func start() async {
         guard await state.tryStart() else {
             return
         }
 
         verboseLog("[minimuxer] Starting heartbeat task...")
-        Task.detached {
+        // The CoreDevice transport owns its Marco/Polo heartbeat on the
+        // gateway; a second probe loop would open a duplicate heartbeat
+        // client on the same tunnel.
+        if gateway.coreDeviceTransportEnabled {
+            verboseLog("[SIDESTORE_COREDEVICE] HEARTBEAT_PROBE_SKIPPED reason=coredevice_owns_heartbeat")
+            return
+        }
+        Task.detached { [weak self] in
+            guard let self = self else { return }
             verboseLog("[minimuxer] heartbeat-task: started")
 
-            await heartbeatLoop()
+            await self.heartbeatLoop()
 
-            await state.terminate()
-            lastBeatSuccessful = false
+            await self.state.terminate()
+            self.lastBeatSuccessful = false
             verboseLog("[minimuxer] heartbeat-task: stopped")
         }
     }
 
-    /// Signal the heartbeat task to stop. The task will exit on next iteration.
-    static func stop() async {
+    // Signal the heartbeat task to stop. will exit on next iteration.
+    func stop() async {
         await state.stop()
         lastBeatSuccessful = false
         verboseLog("[minimuxer] HeartbeatService stop requested")
     }
 
-    private static func logIfNeeded(_ message: String, isVerbose: Bool = false) {
+    private func logIfNeeded(_ message: String, isVerbose: Bool = false) {
         if message != lastErrorDescription {
             if isVerbose {
                 verboseLog("[minimuxer] heartbeat-task: \(message)")
@@ -76,44 +99,45 @@ final internal class HeartbeatService {
         }
     }
 
-    private static func heartbeatLoop() async {
-        while !MuxerService.shared.isListening {
-            logIfNeeded("Waiting for usbmuxd to be ready...", isVerbose: true)
-            try? await Task.sleep(nanoseconds: MinimuxerConstants.heartbeatSleepNs)
+    private func heartbeatLoop() async {
+        if self.gateway.requiresUsbmuxd {
+            while !self.proxyServer.isListening {
+                logIfNeeded("Waiting for usbmuxd to be ready...", isVerbose: true)
+                try? await Task.sleep(nanoseconds: sleepNs)
+            }
+            verboseLog("[minimuxer] heartbeat-task: usbmuxd is ready")
         }
-        verboseLog("[minimuxer] heartbeat-task: usbmuxd is ready")
 
-        var currentInterval: UInt64 = 1000
+        var currentInterval: UInt64 = MinimuxerConstants.heartbeatInterval
 
         while await state.running {
             let tunnelPeerIp: String
             do {
-                tunnelPeerIp = try await DeviceEndpoint.shared.ip()
+                tunnelPeerIp = try await self.endpoint.ip()
             } catch {
                 logIfNeeded("device IP unavailable", isVerbose: true)
                 lastBeatSuccessful = false
-                try? await Task.sleep(nanoseconds: MinimuxerConstants.heartbeatSleepNs)
+                try? await Task.sleep(nanoseconds: sleepNs)
                 continue
             }
             
             // verify tunnel/device reachability first
-            if !Minimuxer.shared.testDeviceConnection(ifaddr: tunnelPeerIp) {
+            let targetPort = self.gateway.servicePort
+            if !NetworkUtils.testTCP(ip: tunnelPeerIp, port: targetPort) {
                 logIfNeeded("device IP not reachable, waiting...", isVerbose: true)
                 lastBeatSuccessful = false
-                try? await Task.sleep(nanoseconds: MinimuxerConstants.heartbeatSleepNs)
+                try? await Task.sleep(nanoseconds: sleepNs)
                 continue
             }
 
             do {
-                var newInterval: UInt64 = 0
-                try await IdeviceGateway.shared.performHeartbeat(interval: currentInterval, newInterval: &newInterval)
-                currentInterval = newInterval > 0 ? newInterval : 1000
+                currentInterval = try await self.gateway.performHeartbeat(interval: currentInterval)
                 lastBeatSuccessful = true
                 lastErrorDescription = nil
             } catch {
                 logIfNeeded("Heartbeat failed: \(error)")
                 lastBeatSuccessful = false
-                try? await Task.sleep(nanoseconds: MinimuxerConstants.heartbeatSleepNs)
+                try? await Task.sleep(nanoseconds: sleepNs)
             }
         }
     }

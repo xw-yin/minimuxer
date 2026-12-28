@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import Minimuxer
+import MinimuxerCommon
 
 final class FFIDispatcherTests: XCTestCase {
     private final class ConcurrencyProbe: @unchecked Sendable {

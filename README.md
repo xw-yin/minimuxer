@@ -7,37 +7,48 @@
 ## Architecture
 
 ```
-Sources/
-├── MinimuxerApi.swift               ← Public API contracts (Minimuxer, NetworkObserver, WirelessPair)
-├── MinimuxerImpl.swift              ← Core Minimuxer API implementation
-├── IdeviceGateway.swift             ← Gateway layer communicating with IDevice C/FFI library
-├── MinimuxerConstants.swift         ← Constants & default configurations
-├── MinimuxerError.swift             ← Public error definitions
-├── Services/
-│   ├── DeviceEndpoint.swift         ← Active target device IP state
-│   ├── HeartbeatService.swift       ← Heartbeat keep-alive service
-│   ├── Mounter.swift                ← Developer Disk Image (DDI) mounter
-│   ├── MuxerService.swift           ← Usbmuxd fake server listener over TCP
-│   ├── NetworkIfaceScanner.swift    ← Network interface scanning & route reachability detection
-│   ├── NetworkObserverService.swift ← Network path monitoring (NWPathMonitor) & endpoint lifecycle
-│   └── WirelessPairService.swift    ← Wireless pairing service & PIN verification
-└── Types/
-    ├── PairingProtocol.swift        ├── Protocol types (.lockdown, .rppairing)
-    └── RawPacket.swift              └── Low-level packet parsing
+├── Common/                          ← MinimuxerCommon package
+│   ├── FFIDispatcher.swift          ← Serial GCD dispatch queue utility for FFI calls
+│   ├── MinimuxerConstants.swift     ← Constants & default configurations
+│   └── NetworkUtils.swift           ← TCP socket probing & device reachability checks
+├── DeviceGateway/                   ← DeviceGateway package (libimobiledevice / idevice)
+│   ├── DeviceGatewayAPI.swift       ← Gateway protocol definitions
+│   ├── idevice/                     ← Idevice backend implementation
+│   └── libimobiledevice/            ← Libimobiledevice backend implementation
+└── Sources/                         ← Main Minimuxer package
+    ├── MinimuxerApi.swift           ← Public API contracts & Minimuxer composition root
+    ├── MinimuxerImpl.swift          ← Core Minimuxer API implementation
+    ├── EMProxyImpl.swift            ← EMProxy wrapper implementation
+    ├── MinimuxerError.swift         ← Public error definitions
+    ├── Services/
+    │   ├── DeviceConnectionManager.swift ← Route discovery & connection reachability
+    │   ├── DeviceEndpoint.swift     ← Active target device IP state
+    │   ├── HeartbeatService.swift   ← Heartbeat keep-alive service
+    │   ├── Mounter.swift            ← Developer Disk Image (DDI) mounter
+    │   ├── NetworkIfaceScanner.swift← Network interface scanner
+    │   ├── NetworkObserverService.swift ← Network path monitoring (NWPathMonitor) & endpoint lifecycle
+    │   ├── UsbmuxdProxyServer.swift ← Usbmuxd proxy server listener over TCP
+    │   └── WirelessPairService.swift← Wireless pairing service & PIN verification
+    └── Types/
+        └── RawPacket.swift          ← Low-level packet parsing
 ```
 
 ## Dependencies
 
-- **IDevice**: Pre-built `idevice-xcframework` binary target providing lower-level C/FFI bindings for iOS device communication.
+- **DeviceGateway**: Pluggable device gateway backend (`libimobiledevice` and `idevice` C/FFI bindings).
+- **EMProxy**: Pre-built `EMProxy.xcframework` for WireGuard loopback server and handshake handling.
 - **ZIPFoundation**: Used for extracting DDI disk images and IPA application bundles.
 
 ## Key APIs & Connection Modes
 
 ### Public APIs (`Minimuxer`)
 
-- `Minimuxer.shared`: Primary API for app installation, uninstallation, DDI mounting, profile management, and AFC file operations.
-- `Minimuxer.network`: Handles network path monitoring, interface scanning, and endpoint attachment/detachment.
-- `Minimuxer.wirelessPair`: Manages wireless pairing flow and PIN verification (iOS 27+).
+- `Minimuxer.shared(backend:)`: Memoized singleton factory returning an instance with:
+  - `.core`: Primary API for app installation, uninstallation, DDI mounting, profile management, and AFC file operations.
+  - `.network`: Handles network path monitoring, interface scanning, and endpoint attachment/detachment.
+  - `.wirelessPair`: Manages wireless pairing flow and PIN verification (iOS 27+).
+  - `.emproxy`: Controls EMProxy WireGuard loopback server and handshake client.
+  - `.gateway`: Active device gateway backend (`libimobiledevice` or `idevice`).
 
 ### Connection Modes
 
@@ -51,3 +62,30 @@ Sources/
 ```bash
 swift build
 ```
+
+---
+
+## Authors
+
+- [@jkcoxson](https://github.com/jkcoxson)
+- [@mahee96](https://github.com/mahee96)
+- [@nythepegasus](https://github.com/nythepegasus)
+
+---
+
+## Credits and References
+
+- Baseline Rust implementation from [minimuxer](https://github.com/jkcoxson/minimuxer) by [@jkcoxson](https://github.com/jkcoxson)
+- RPPairing initial Rust implementation end-to-end support added in minimuxer by [@hugeblack](https://github.com/hugeblack) backed by Remote Pairing(RPPairing) implementation in `idevice`
+- Swift complete rewrite by [@mahee96](https://github.com/mahee96)
+- VPN auto-discovery initial research by [@nythepegasus](https://github.com/nythepegasus)
+- Enhanced research for end-to-end VPN auto-discovery and probing implementation by [@mahee96](https://github.com/mahee96)
+- Port from `rustylibimobiledevice` bridge to `idevice` bridge by [@mahee96](https://github.com/mahee96)
+- Alternative device-gateway (`libimobiledevicegateway`) bridge implementation backed by `libimobiledevice` by [@mahee96](https://github.com/mahee96)
+- Alternative RPPairing ground-up implementation in C++ (based on spec from [jkcoxson's rppairing-spec](https://jkcoxson.com/blog/rppairing-spec)) called [RemotePairingKit](https://github.com/mahee96/RemotePairingKit) by [@mahee96](https://github.com/mahee96)
+
+---
+
+## License
+
+This project is licensed under the terms of the **GNU Affero General Public License v3.0** (AGPL-3.0).

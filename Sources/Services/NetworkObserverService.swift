@@ -11,9 +11,30 @@ import Combine
 
 final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Sendable {
 
+    var onNetworkChanged: (() async -> Void)?
+
+    public let pathSubject = PassthroughSubject<NWPath, Never>()
+    public var pathPublisher: AnyPublisher<NWPath, Never> {
+        pathSubject.eraseToAnyPublisher()
+    }
+
+    let connectionManager: DeviceConnectionManager
+    let endpoint: DeviceEndpoint
+    let proxyServer: UsbmuxdProxyServer
+
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "net.monitor")
     private let state = State()
+
+    init(
+        connectionManager: DeviceConnectionManager,
+        endpoint: DeviceEndpoint,
+        proxyServer: UsbmuxdProxyServer
+    ) {
+        self.connectionManager = connectionManager
+        self.endpoint = endpoint
+        self.proxyServer = proxyServer
+    }
     
     private actor State {
         var started = false
@@ -41,6 +62,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
                 return
             }
             self.monitor.pathUpdateHandler = { path in
+                self.pathSubject.send(path)
                 continuation.yield(path)
             }
         }
@@ -50,7 +72,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         let task = Task.detached { [weak self] in
             for await path in paths {
                 verboseLog("[minimuxer] [net] path changed, status: \(path.status)")
-                await self?.refreshEndpoint()
+                await self?.handleNetworkChange()
             }
         }
         await state.with { $0.observationTask = task }
@@ -58,86 +80,108 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         return true
     }
     
-    func refreshEndpoint() async {
+    private func handleNetworkChange() async {
+        await refreshEndpoint()
+        
+        // Always re-evaluate and publish network change events as is
         debugLog("[minimuxer] [net] dispatching status update to subscribers")
-        Task.detached {
-            let readyResult = await Minimuxer.shared.isReady()
-            if let impl = Minimuxer.shared as? MinimuxerImpl {
-                debugLog("[minimuxer] [net] publishing status update to subscribers")
-                impl.statusSubject.send(readyResult)
-            }
-        }
-
+        await onNetworkChanged?()
+    }
+    
+    func refreshEndpoint() async {
+        let manager = self.connectionManager
         verboseLog("[minimuxer] [net] refreshing interfaces list and peers")
-        let changed = await NetworkIfaceScanner.shared.refresh()
-        guard changed else { return }
-
-        let connectionMode = await NetworkIfaceScanner.shared.getPreferredConnectionMode()
+        let ifacesChanged = await manager.refresh()
+        
+        let connectionMode = await manager.getPreferredConnectionMode()
+        if !ifacesChanged {
+            // A concurrent readiness check can finish before the first observer
+            // publishes its selected peer. Reconcile a missing or stale endpoint.
+            guard connectionMode == .wifiDirect else { return }
+            let cached = try? await self.endpoint.ip()
+            let selected = await manager.effectivePeerIp
+            guard cached != selected else { return }
+        }
 
         switch connectionMode {
             case .notConfigured:
-                debugLog("[minimuxer] [net] connection mode not configured. skipping refreshEndpoint...")
+                debugLog("[minimuxer] [net] connection mode not configured. skipping endpoint update...")
                 return
                 
             case .localVPN:
                 verboseLog("[minimuxer] [net] retrive the first uTun vpn interface info")
-                if let info = await NetworkIfaceScanner.shared.vpnIface {
+                if let info = await manager.vpnIface {
                     verboseLog("""
                     [minimuxer] [net] vpn interface detected
                       • name: \(info.name)
-                      • ip: \(info.hostIP)
-                      • mask: \(info.maskIP)
+                      • addresses: \(info.interfaceAddresses.description)
                       • linkType: \(info.linkType)
-                      • reportedPeer: \(info.reportedPeer ?? "nil")
-                      • derivedPeer: \(info.derivedPeer ?? "nil")
+                      • linkLayerDestinationIP: \(info.linkLayerDestinationIP?.description ?? "nil")
+                      • destinationIPs: [\(info.destinationIPs.map { $0.description }.joined(separator: ", "))]
+                      • destinationGatewayIPs: [\(info.destinationGatewayIPs.map { $0.description }.joined(separator: ", "))]
                     
                     """)
 
-                    let scanner = await NetworkIfaceScanner.shared
-                    let overrideIp = await scanner.overridePeerIp
-                    let isOverridden = !(overrideIp ?? "").isEmpty
-
-                    let effectiveIp = await isOverridden
-                            ? (scanner.isOverridePeerIpReachable ? overrideIp : nil)            // when override active, we don't question user intent
-                            : (scanner.isDerivedPeerIpReachable ? scanner.derivedPeerIp : nil)  // only if not overriden, we try to use auto discovered
-                    let effectivePeer = isOverridden ? "overridePeer" : "derivedPeerIp"
+                    let overrideIp = await manager.overridePeerIp
+                    let overrideReachable = await manager.isOverridePeerIpReachable
+                    let derivedIp = await manager.derivedPeerIp
+                    let derivedReachable = await manager.isDerivedPeerIpReachable
+                    let effectiveIp = overrideReachable ? overrideIp : (derivedReachable ? derivedIp : nil)
+                    let effectivePeer = overrideReachable ? "overridePeer" : "derivedPeerIp"
+                    debugLog("[SIDESTORE_COREDEVICE] ENDPOINT_SELECT selected_source=\(effectivePeer) reachable=\(effectiveIp != nil)")
 
                     if let peer = effectiveIp {
                         verboseLog("[minimuxer] [net] update device IP with effective tunnel peer: '\(effectivePeer)'")
-                        await DeviceEndpoint.shared.update(peer)
-                        MuxerService.shared.notifyDeviceAttached(tunnelPeerIp: peer)
+                        await self.endpoint.update(peer)
+                        self.proxyServer.notifyDeviceAttached(tunnelPeerIp: peer)
                     } else {
                         verboseLog("[minimuxer] [net] peer not available for \(info.name)")
-                        await DeviceEndpoint.shared.clear()
-                        MuxerService.shared.notifyDeviceDetached()
+                        await self.endpoint.clear()
+                        self.proxyServer.notifyDeviceDetached()
                     }
 
                 } else {
                     verboseLog("[minimuxer] [net] no local VPN interface detected")
-                    await DeviceEndpoint.shared.clear()
-                    MuxerService.shared.notifyDeviceDetached()
+                    await self.endpoint.clear()
+                    self.proxyServer.notifyDeviceDetached()
                 }
             
+            case .wifiDirect:
+                // EXPERIMENT: effective peer already resolved (Wi-Fi direct
+                // preferred, loopback tunnel peer as fallback).
+                let effectiveIp = await manager.effectivePeerIp
+                let effectiveReachable = await manager.isEffectivePeerReachable
+                let viaDirect = await manager.effectivePeerIsWifiDirect
+                debugLog("[SIDESTORE_COREDEVICE] ENDPOINT_SELECT selected_source=\(viaDirect ? "wifiDirect" : "loopbackFallback") reachable=\(effectiveReachable)")
+                if effectiveReachable, let peer = effectiveIp {
+                    verboseLog("[minimuxer] [net] update device IP with wifi-direct effective peer: '\(peer)'")
+                    await self.endpoint.update(peer)
+                    self.proxyServer.notifyDeviceAttached(tunnelPeerIp: peer)
+                } else {
+                    verboseLog("[minimuxer] [net] wifi-direct: no reachable peer (direct and loopback fallback both down)")
+                    await self.endpoint.clear()
+                    self.proxyServer.notifyDeviceDetached()
+                }
+
             case .remoteServer:
-                let scanner = await NetworkIfaceScanner.shared
-                let isReachable = await scanner.isRemoteServerIpReachable
-                if let remoteIp = await scanner.remoteServerIp  {
+                let isReachable = await manager.isRemoteServerIpReachable
+                if let remoteIp = await manager.remoteServerIp {
                     verboseLog("""
                     [minimuxer] [net] remote server endpoint detected \(isReachable ? "and reachable" : "but unreachable")
                       • remoteServerIp: \(remoteIp)
                     
                     """)
                     if isReachable {
-                        await DeviceEndpoint.shared.update(remoteIp)
-                        MuxerService.shared.notifyDeviceAttached(tunnelPeerIp: remoteIp)
+                        await self.endpoint.update(remoteIp)
+                        self.proxyServer.notifyDeviceAttached(tunnelPeerIp: remoteIp)
                     } else {
-                        await DeviceEndpoint.shared.clear()
-                        MuxerService.shared.notifyDeviceDetached()
+                        await self.endpoint.clear()
+                        self.proxyServer.notifyDeviceDetached()
                     }
                 } else {
                     verboseLog("[minimuxer] [net] remote server endpoint unreachable")
-                    await DeviceEndpoint.shared.clear()
-                    MuxerService.shared.notifyDeviceDetached()
+                    await self.endpoint.clear()
+                    self.proxyServer.notifyDeviceDetached()
                 }
             }
     }
@@ -174,7 +218,7 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
     var isUsbSatisfied: Bool {
         return NetworkIfaceScanner.scan(quiet: true).contains { info in
             let name = info.name.lowercased()
-            return name.hasPrefix("en") && name != "en0" && info.hostIP.hasPrefix("169.254.")
+            return name.hasPrefix("en") && name != "en0" && (info.interfaceAddresses.v4.first?.host.hasPrefix("169.254.") == true)
         }
     }
     
@@ -192,11 +236,33 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
 
     // True when at least one `utun*` interface is active (userspace VPN — ex: wireguard).
     var isUTunAvailable: Bool {
-        return NetworkIfaceScanner.scan(quiet: true).contains { $0.name.hasPrefix("utun") }
+        return NetworkIfaceScanner.scan(quiet: true).contains { $0.name.lowercased().hasPrefix("utun") }
     }
 
     // True when at least one `ipsec*` interface is active (IKEv2/IPSec kernel VPN).
     var isIKEv2IPSecAvailable: Bool {
-        return NetworkIfaceScanner.scan(quiet: true).contains { $0.name.hasPrefix("ipsec") }
+        return NetworkIfaceScanner.scan(quiet: true).contains { $0.name.lowercased().hasPrefix("ipsec") }
+    }
+
+    var activeInterfaces: [LocalInterfaceInfo] {
+        return NetworkIfaceScanner.scan(quiet: true).map { info in
+            let isLinkLocal = info.interfaceAddresses.v4.first?.host.hasPrefix("169.254.") == true
+            let type = LocalInterfaceType(name: info.name, isLinkLocal: isLinkLocal)
+            let v4 = info.interfaceAddresses.v4.first
+            let v6 = info.interfaceAddresses.v6.first
+            
+            return LocalInterfaceInfo(
+                name: info.name,
+                ip: v4?.host ?? (v6 ?? ""),
+                ipv6: v6,
+                subnet: v4?.mask ?? "",
+                type: type
+            )
+        }.sorted {
+            if $0.type != $1.type {
+                return $0.type < $1.type
+            }
+            return $0.name.lowercased().localizedCompare($1.name.lowercased()) == .orderedAscending
+        }
     }
 }

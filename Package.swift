@@ -4,8 +4,9 @@ import PackageDescription
 let package = Package(
     name: "Minimuxer",
     platforms: [
-        .iOS(.v13),
-        .macOS(.v11)
+        .iOS(.v14),
+        .macOS(.v11),
+        .tvOS(.v14)
     ],
     products: [
         .library(
@@ -17,38 +18,29 @@ let package = Package(
         .package(
             url: "https://github.com/weichsel/ZIPFoundation.git",
             .upToNextMajor(from: "0.9.0")
-        )
+        ),
+        .package(path: "Common"),
+        .package(path: "DeviceGateway")
     ],
     targets: [
-//        .binaryTarget(
-//            name: "IDevice",
-//            url: "https://github.com/jkcoxson/idevice/releases/download/v0.1.64/idevice-xcframework-v0.1.64.zip",
-//            checksum: "b8250402a23c850f80b9be1d4add309aae6c935ee6a797b73616e4d8f170be5d"
-//        ),
-        .binaryTarget(
-            name: "IDevice",
-            url: "https://github.com/SideStore/idevice/releases/download/v0.1.64-ss-7ec402e/idevice-xcframework-v0.1.64-ss-7ec402e.zip",
-            checksum: "b148f8dc918e9c6ac8c1e573ec571250a7fb9d63c7a28116b732d598b5ba96b5"
-        ),
-//         .binaryTarget(
-//             name: "IDevice",
-//             path: "../../local/idevice/swift/bundle.zip"
-//         ),
         .binaryTarget(
             name: "EMProxy",
-            url: "https://github.com/SideStore/em_proxy/releases/download/v0.9.2/EMProxy.xcframework.zip",
-            checksum: "4a4ae57ae2e6e110484399a72b95fcdeda8db2aff658cf3793761371098dee08"
+            url: "https://github.com/SideStore/em_proxy/releases/download/v0.9.3/EMProxy.xcframework.zip#Minimuxer",
+            checksum: "3998789c38d09b55e488d46e31897affc7bbcb9c244d7a9d5b2d5cf6afd916c3"
         ),
 //         .binaryTarget(
 //             name: "EMProxy",
 //             path: "../../local/em_proxy/libs/EMProxy.xcframework"
 //         ),
 
-        // MARK: Main SPM target
+        // Main SPM target
         .target(
             name: "Minimuxer",
             dependencies: [
-                "IDevice",
+                .product(name: "MinimuxerCommon", package: "Common"),
+                .product(name: "DeviceGatewayAPI", package: "DeviceGateway"),
+                .product(name: "IdeviceGateway", package: "DeviceGateway"),
+                .product(name: "LibimobiledeviceGateway", package: "DeviceGateway"),
                 "EMProxy",
                 .product(name: "ZIPFoundation", package: "ZIPFoundation")
             ],
@@ -56,8 +48,10 @@ let package = Package(
         ),
         .testTarget(
             name: "MinimuxerTests",
-            dependencies: ["Minimuxer"],
+            dependencies: ["Minimuxer", .product(name: "MinimuxerCommon", package: "Common")],
             path: "Tests"
         )
-    ]
+    ],
+    cLanguageStandard: .gnu11,
+    cxxLanguageStandard: .gnucxx14
 )
