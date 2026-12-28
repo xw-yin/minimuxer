@@ -43,6 +43,26 @@ actor DeviceConnectionManager {
     var isEffectivePeerReachable = false
     var effectivePeerIsWifiDirect = false
 
+    private var failedDirectPeers: [String: Date] = [:]
+
+    func rejectDirectPeer(_ ip: String) -> Bool {
+        guard getPreferredConnectionMode() == .wifiDirect, gateway.pairingFileType == .rppairing,
+              effectivePeerIsWifiDirect, effectivePeerIp == ip else { return false }
+        failedDirectPeers[ip] = Date().addingTimeInterval(60)
+        debugLog("[minimuxer] wifi-direct: RemotePairing failed after TCP success, reselecting endpoint")
+        return true
+    }
+
+    private func eligibleDirectPeers(_ candidates: [String]) -> [String] {
+        let now = Date()
+        failedDirectPeers = failedDirectPeers.filter {
+            candidates.contains($0.key) && ($0.value > now || gateway.hasActiveTransportBatch)
+        }
+        // Bound the number of handshakes before trying the tunnel.
+        guard failedDirectPeers.count < 3 else { return [] }
+        return candidates.filter { failedDirectPeers[$0] == nil }
+    }
+
     private let lock = NSLock()
     private nonisolated(unsafe) var cachedDeviceProbeTimeout: Int
 
@@ -106,6 +126,7 @@ actor DeviceConnectionManager {
     @discardableResult
     func refresh(quietScan: Bool = false) async -> Bool {
         let connectionMode = getPreferredConnectionMode()
+        if connectionMode != .wifiDirect { failedDirectPeers.removeAll() }
         defer { lastConnectionMode = connectionMode }
 
         switch connectionMode {
@@ -192,7 +213,7 @@ actor DeviceConnectionManager {
                 let candidates = Self.wifiDirectCandidates(from: interfacesCache)
                 directCandidateCount = candidates.count
                 debugLog("[minimuxer] wifi-direct: local candidates=\(candidates.count) servicePort=\(gateway.servicePort)")
-                wifiDirectIp = await firstReachable(candidates)
+                wifiDirectIp = await firstReachable(eligibleDirectPeers(candidates))
                 isWifiDirectReachable = wifiDirectIp != nil
 
                 if isWifiDirectReachable, let directIp = wifiDirectIp {
@@ -320,7 +341,7 @@ actor DeviceConnectionManager {
         var result = [String]()
         for info in ordered {
             let addresses = info.interfaceAddresses
-            let v4 = addresses.v4.map { $0.host }.filter { !$0.hasPrefix("169.254.") && $0 != "0.0.0.0" }
+            let v4 = addresses.v4.map { $0.host }.filter { $0 != "0.0.0.0" }
             let v6 = addresses.v6.filter { $0 != "::" && $0 != "::1" }.map { ip in
                 ip.lowercased().hasPrefix("fe80:") ? ip + "%" + info.name : ip
             }

@@ -517,6 +517,23 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
 
     func fetchUDID() async throws(MinimuxerError) -> String {
+        // Only retry this read-only preflight. Never replay an install on a new route.
+        var attempted = Set<String>()
+        while true {
+            let peer = try? await endpoint.ip()
+            do {
+                return try await fetchUDIDOnce()
+            } catch {
+                guard case .notReachable = error, !Task.isCancelled, let peer,
+                      attempted.count < 3, attempted.insert(peer).inserted,
+                      await connectionManager.rejectDirectPeer(peer) else { throw error }
+                await network.refreshEndpoint()
+                guard let next = try? await endpoint.ip(), !attempted.contains(next) else { throw error }
+            }
+        }
+    }
+
+    private func fetchUDIDOnce() async throws(MinimuxerError) -> String {
         try await runWithChecks("while fetching device UDID", catchAll: MinimuxerError.fetchUDID) {
             try await self.gateway.fetchUDID()
         }
