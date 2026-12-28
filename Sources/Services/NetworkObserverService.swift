@@ -93,11 +93,16 @@ final internal class NetworkObserverService: NetworkObserverAPI, @unchecked Send
         verboseLog("[minimuxer] [net] refreshing interfaces list and peers")
         let ifacesChanged = await manager.refresh()
         
-        guard ifacesChanged else {
-            return
-        }
-        
         let connectionMode = await manager.getPreferredConnectionMode()
+        if !ifacesChanged {
+            // A concurrent readiness check can finish before the first observer
+            // publishes its selected peer. Reconcile a missing or stale endpoint.
+            guard connectionMode == .wifiDirect else { return }
+            let cached = try? await self.endpoint.ip()
+            let selected = await manager.effectivePeerIp
+            guard cached != selected else { return }
+        }
+
         switch connectionMode {
             case .notConfigured:
                 debugLog("[minimuxer] [net] connection mode not configured. skipping endpoint update...")

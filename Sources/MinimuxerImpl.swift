@@ -226,7 +226,11 @@ final internal class MinimuxerImpl: MinimuxerAPI {
                     return .failure(.noDevice("VPN tunnel iface is up but tunnel peer IP is not yet reachable — VPN may not be routing device traffic correctly. Cause: \(error.localizedDescription)"))
                 case .wifiDirect:
                     debugLog("[minimuxer] minimuxer not ready: wifi-direct and loopback fallback both unreachable")
-                    return .failure(.noDevice("Wi-Fi 直连未找到可用的设备服务，请检查无线局域网、本地网络权限和配对端口。 \(error.localizedDescription)"))
+                    let count = await connectionManager.directCandidateCount
+                    if count == 0 {
+                        return .failure(.noDevice("未找到可用的本机网络地址，请检查 Wi-Fi 是否已连接并分配地址。"))
+                    }
+                    return .failure(.noDevice("直连未建立，已检查 \(count) 个本机地址，当前设备服务端口为 \(gateway.servicePort)。请检查本地网络权限和配对端口。"))
                 case .remoteServer:
                     debugLog("[minimuxer] minimuxer not ready: remote endpoint IP is not configured or reachable")
                     return .failure(.noDevice("Remote endpoint IP is not configured or reachable. Cause: \(error.localizedDescription)"))

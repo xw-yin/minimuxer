@@ -28,9 +28,13 @@ private func sockaddrIPv4(_ sa: inout sockaddr) -> UInt32? {
     return inet_pton(AF_INET, s, &a) == 1 ? a.s_addr.bigEndian : nil
 }
 
-private func sockaddrIPv6(_ sa: inout sockaddr) -> String? {
-    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-    guard getnameinfo(&sa, socklen_t(sa.sa_len), &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0,
+// A sockaddr value only holds 16 bytes. Keep the original sockaddr_in6
+// storage alive for the complete getnameinfo call, including its scope ID.
+private func sockaddrIPv6(_ sa: UnsafePointer<sockaddr>) -> String? {
+    let length = socklen_t(sa.pointee.sa_len)
+    guard length == socklen_t(MemoryLayout<sockaddr_in6>.size) else { return nil }
+    var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+    guard getnameinfo(sa, length, &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0,
           let s = String(validatingUTF8: buf) else { return nil }
     return s.components(separatedBy: "%").first ?? s
 }
@@ -244,7 +248,7 @@ internal final class RouteSnapshot: Sendable {
                 let msgPtr = raw.baseAddress!.advanced(by: offset)
                 let rtm = msgPtr.assumingMemoryBound(to: rt_msghdr.self).pointee
                 let msgLen = Int(rtm.rtm_msglen)
-                guard msgLen > 0 else { 
+                guard msgLen >= MemoryLayout<rt_msghdr>.size, msgLen <= neededLen - offset else {
                     return 
                 }
 
@@ -268,9 +272,12 @@ internal final class RouteSnapshot: Sendable {
                 for i in 0..<Int(RTAX_MAX) {
                     guard (rtm.rtm_addrs & (1 << i)) != 0 else { continue }
 
+                    let remaining = msgLen - msgPtr.distance(to: cursor)
+                    guard remaining >= 2 else { break }
                     let saLenByte = cursor.load(as: UInt8.self)
                     let saLen = saLenByte == 0 ? MemoryLayout<sockaddr>.size : Int(saLenByte)
 
+                    guard saLen <= remaining else { break }
                     if i == Int(RTAX_NETMASK) {
                         if let raw = sockaddrNetmaskIPv4(cursor, saLen: saLen) {
                             destIPv4MaskRaw = raw
@@ -295,7 +302,7 @@ internal final class RouteSnapshot: Sendable {
                                 gwIPv4 = str
                                 gwIPv4Raw = raw
                             }
-                        } else if sa.sa_family == UInt8(AF_INET6), let str = sockaddrIPv6(&sa) {
+                        } else if sa.sa_family == UInt8(AF_INET6), let str = sockaddrIPv6(cursor.assumingMemoryBound(to: sockaddr.self)) {
                             if i == Int(RTAX_DST) {
                                 destIPv6 = str
                             } else if i == Int(RTAX_IFA) {
@@ -638,15 +645,13 @@ internal enum NetworkIfaceScanner {
                             }
                         }
                     } else if family == UInt8(AF_INET6) {
-                        var sa6 = addr.pointee
-                        if let ip6 = sockaddrIPv6(&sa6) {
+                        if let ip6 = sockaddrIPv6(addr) {
                             let cur = ifaceAddressesMap[lowerName] ?? IPAddresses()
                             ifaceAddressesMap[lowerName] = IPAddresses(v4: cur.v4, v6: cur.v6 + [ip6])
                         }
 
                         if (flags & IFF_POINTOPOINT) != 0, let dstAddr = e.ifa_dstaddr {
-                            var dst6 = dstAddr.pointee
-                            if let dstStr6 = sockaddrIPv6(&dst6) {
+                            if let dstStr6 = sockaddrIPv6(dstAddr) {
                                 let prev = linkLayerDestinationIPMap[lowerName]
                                 linkLayerDestinationIPMap[lowerName] = IP(v4: prev?.v4, v6: dstStr6)
                             }

@@ -37,6 +37,7 @@ actor DeviceConnectionManager {
     // Wi-Fi LAN address (direct, no loopback VPN) or, when that probe fails,
     // the loopback tunnel peer resolved exactly like .localVPN mode.
     var wifiDirectIp: String?
+    private(set) var directCandidateCount = 0
     var isWifiDirectReachable = false
     var effectivePeerIp: String?
     var isEffectivePeerReachable = false
@@ -77,25 +78,29 @@ actor DeviceConnectionManager {
             debugLog("[minimuxer] [iface] tcpProbe skipped — IP is nil or empty")
             return false
         }
+        return await firstReachable([ip]) != nil
+    }
+
+    // Resolve the daemon port once per set of local addresses, not once per IP.
+    private func firstReachable(_ candidates: [String]) async -> String? {
+        guard !candidates.isEmpty else { return nil }
         let currentProtocol = gateway.pairingFileType
         let currentPort = gateway.servicePort
-        var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
-
-        if !reachable, let resolver = connectionConfigCache?.resolveServicePort {
-            let current = ServicePort(protocolType: currentProtocol, port: currentPort)
-            let resolved = await resolver(current)
-
-            if resolved.port != currentPort {
-                // retry probe after resolving new target port
-                let newPortReachable = NetworkUtils.testTCP(ip: ip, port: resolved.port, timeoutMs: deviceProbeTimeout)
-                if newPortReachable {
-                    gateway.setPort(resolved.port, for: currentProtocol)
-                    reachable = true
-                }
+        func probe(_ port: UInt16) -> String? {
+            for ip in candidates {
+                let ok = NetworkUtils.testTCP(ip: ip, port: port, timeoutMs: self.deviceProbeTimeout)
+                debugLog("[minimuxer] [iface] tcpProbe \(ip):\(port) (protocol: .\(currentProtocol)) -> \(ok ? "reachable" : "unreachable")")
+                if ok { return ip }
             }
+            return nil
         }
-        debugLog("[minimuxer] [iface] tcpProbe \(ip):\(gateway.servicePort) (protocol: .\(gateway.pairingFileType)) -> \(reachable ? "reachable" : "unreachable")")
-        return reachable
+        if let ip = probe(currentPort) { return ip }
+        guard let resolver = connectionConfigCache?.resolveServicePort else { return nil }
+        let resolved = await resolver(ServicePort(protocolType: currentProtocol, port: currentPort))
+        guard resolved.port != currentPort, gateway.pairingFileType == currentProtocol,
+              let ip = probe(resolved.port) else { return nil }
+        gateway.setPort(resolved.port, for: currentProtocol)
+        return ip
     }
 
     @discardableResult
@@ -184,8 +189,11 @@ actor DeviceConnectionManager {
                 let lastEffectiveIsDirect = effectivePeerIsWifiDirect
                 interfacesCache = NetworkIfaceScanner.scan(quiet: quietScan)
 
-                wifiDirectIp = Self.resolveWifiDirectIp(from: interfacesCache)
-                isWifiDirectReachable = await tcpProbe(wifiDirectIp)
+                let candidates = Self.wifiDirectCandidates(from: interfacesCache)
+                directCandidateCount = candidates.count
+                debugLog("[minimuxer] wifi-direct: local candidates=\(candidates.count) servicePort=\(gateway.servicePort)")
+                wifiDirectIp = await firstReachable(candidates)
+                isWifiDirectReachable = wifiDirectIp != nil
 
                 if isWifiDirectReachable, let directIp = wifiDirectIp {
                     effectivePeerIp = directIp
@@ -298,7 +306,7 @@ actor DeviceConnectionManager {
     // EXPERIMENT: the device's own LAN address. en0 (Wi-Fi) first, then the
     // personal-hotspot bridge, then other wired en* interfaces. Tunnel,
     // cellular, loopback and AWDL interfaces are never direct candidates.
-    static func resolveWifiDirectIp(from interfaces: Set<NetInfo>) -> String? {
+    static func wifiDirectCandidates(from interfaces: Set<NetInfo>) -> [String] {
         func priority(_ name: String) -> Int? {
             let lower = name.lowercased()
             if lower == "en0" { return 0 }
@@ -306,17 +314,19 @@ actor DeviceConnectionManager {
             if lower.hasPrefix("en") { return 2 }
             return nil
         }
-        let candidates = interfaces
-            .filter { !($0 is TunnelNetInfo) && $0.isUp }
-            .compactMap { info -> (Int, String)? in
-                guard let prio = priority(info.name),
-                      let v4 = info.interfaceAddresses.v4.first,
-                      !v4.host.hasPrefix("169.254."),
-                      v4.mask != "255.255.255.255" else { return nil }
-                return (prio, v4.host)
+        let ordered = interfaces.filter { !($0 is TunnelNetInfo) && $0.isUp && priority($0.name) != nil }
+            .sorted { (priority($0.name) ?? 3, $0.name) < (priority($1.name) ?? 3, $1.name) }
+        var seen = Set<String>()
+        var result = [String]()
+        for info in ordered {
+            let addresses = info.interfaceAddresses
+            let v4 = addresses.v4.map { $0.host }.filter { !$0.hasPrefix("169.254.") && $0 != "0.0.0.0" }
+            let v6 = addresses.v6.filter { $0 != "::" && $0 != "::1" }.map { ip in
+                ip.lowercased().hasPrefix("fe80:") ? ip + "%" + info.name : ip
             }
-            .sorted { $0.0 < $1.0 }
-        return candidates.first?.1
+            for ip in v4 + v6 where seen.insert(ip).inserted { result.append(ip) }
+        }
+        return result
     }
 
     private func resolveLocalVPNTunnel(from interfaces: Set<NetInfo>) async -> (tunnel: TunnelNetInfo?, candidatePeer: CandidatePeer?, isReachable: Bool) {
