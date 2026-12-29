@@ -45,6 +45,8 @@ actor DeviceConnectionManager {
     var effectivePeerIsWifiDirect = false
 
     private var failedDirectPeers: [String: Date] = [:]
+    private var lockdowndFakeUsbmuxd: LockdowndFakeUsbmuxd?
+    private var lockdowndDirectSource: String?
     private(set) var directChannel: String?
 
     func rejectDirectPeer(_ ip: String) -> Bool {
@@ -133,12 +135,14 @@ actor DeviceConnectionManager {
 
         switch connectionMode {
             case .notConfigured:
+                stopLockdowndDirect()
                 debugLog("[minimuxer] [iface] connection mode not configured. skipping refresh...")
                 directChannel = nil
                 connectionConfigCache?.setDirectChannel?(nil)
                 return false
             
             case .localVPN:
+                stopLockdowndDirect()
                 // cache last state in locals
                 let lastInterfacesCache = interfacesCache
                 let lastVpnIface = vpnIface
@@ -292,6 +296,7 @@ actor DeviceConnectionManager {
                 return true
 
             case .remoteServer:
+                stopLockdowndDirect()
                 let rawServerIp = connectionConfigCache?.getRemoteServerIp()
                 let serverIp = (rawServerIp?.isEmpty ?? true) ? nil : rawServerIp
                 let reachable = await tcpProbe(serverIp)
@@ -326,40 +331,59 @@ actor DeviceConnectionManager {
         }
     }
 
-    /// Lockdownd direct: plain connect to the device's own LAN address
-    /// only. The FFI dials the endpoint IP on fixed/dynamic service ports,
-    /// so a local forwarder endpoint (127.0.0.1) can never carry those
-    /// connections; if plain is unreachable, fall back to the utun tunnel.
-    /// Returns effective endpoint IP, or nil to fall back.
+    /// Lockdownd direct via bound-if dial + local fake usbmuxd (see
+    /// LockdowndDirect.swift). Returns effective endpoint IP, or nil to
+    /// fall back to the utun tunnel.
     struct DirectCandidate: Equatable, Sendable {
         let ip: String
         let iface: String
     }
 
+    private func stopLockdowndDirect() {
+        if lockdowndFakeUsbmuxd != nil {
+            lockdowndFakeUsbmuxd?.stop()
+            lockdowndFakeUsbmuxd = nil
+            lockdowndDirectSource = nil
+            gateway.setDirectUsbmuxdPort(nil)
+        }
+    }
+
     private func resolveLockdowndDirect(candidates: [DirectCandidate]) -> String? {
-        // en0 (Wi-Fi) first, then the personal-hotspot bridge (bridge100/ap*):
-        // on cellular there is no en0 address, but with Personal Hotspot on,
-        // bridge100 carries a non-loopback IPv4 that passes the iOS peer
-        // check, so lockdownd direct works without Wi-Fi or a loopback VPN.
+        // en0 (Wi-Fi) first, then the personal-hotspot bridge (bridge100/ap*).
+        // Plain connect to the own LAN address times out; the bound-if dial
+        // (dual-stack, mapped dest bound to lo0, source = candidate address)
+        // is the actual transport, and the fake usbmuxd carries it into the
+        // FFI for lockdownd and StartService dynamic ports alike.
         let v4 = candidates.filter { !$0.ip.contains(":") && !$0.ip.hasPrefix("127.") && !$0.ip.hasPrefix("169.254.") }
         gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
         if v4.isEmpty {
             debugLog("[minimuxer] lockdownd-direct: no en0/bridge candidate address; on cellular turn on Personal Hotspot, falling back to loopback tunnel")
+            stopLockdowndDirect()
             return nil
         }
+        let timeoutMs = max(deviceProbeTimeout, 2000)
         for candidate in v4 {
-            // Bind the source to the candidate interface address: an
-            // auto-selected loopback source is rejected by peer checks.
-            let err = NetworkUtils.testTCP(ip: candidate.ip, port: MinimuxerConstants.lockdowndPort,
-                                           timeoutMs: deviceProbeTimeout, sourceIp: candidate.ip)
+            let err = LockdowndDirect.probe(sourceV4: candidate.ip, timeoutMs: timeoutMs)
             if err == 0 {
-                debugLog("[minimuxer] lockdownd-direct: plain connect \(candidate.ip):62078 via \(candidate.iface) reachable")
+                if lockdowndDirectSource != candidate.ip || lockdowndFakeUsbmuxd == nil {
+                    stopLockdowndDirect()
+                    let gatewayRef = gateway
+                    let server = LockdowndFakeUsbmuxd(sourceV4: candidate.ip) { gatewayRef.pairingFileData }
+                    guard server.start() else {
+                        debugLog("[minimuxer] lockdownd-direct: fake usbmuxd failed to start, falling back to loopback tunnel")
+                        return nil
+                    }
+                    lockdowndFakeUsbmuxd = server
+                    lockdowndDirectSource = candidate.ip
+                    gateway.setDirectUsbmuxdPort(server.port)
+                }
+                debugLog("[minimuxer] lockdownd-direct: bound-if reachable via \(candidate.iface) \(candidate.ip), fake usbmuxd port \(lockdowndFakeUsbmuxd?.port ?? 0)")
                 return candidate.ip
             }
-            let kind = err == ECONNREFUSED ? "not listening" : (err == ETIMEDOUT ? "peer check/AP isolation/no hotspot" : (err == EACCES || err == EPERM ? "sandbox blocked" : "errno \(err)"))
-            debugLog("[minimuxer] lockdownd-direct: plain connect \(candidate.ip):62078 via \(candidate.iface) unreachable (\(kind))")
+            debugLog("[minimuxer] lockdownd-direct: bound-if dial via \(candidate.iface) unreachable (\(LockdowndDirect.classify(err)))")
         }
-        debugLog("[minimuxer] lockdownd-direct: plain direct unreachable, falling back to loopback tunnel (cellular: turn on Personal Hotspot for bridge100 direct)")
+        debugLog("[minimuxer] lockdownd-direct: bound-if direct unreachable, falling back to loopback tunnel (cellular: turn on Personal Hotspot for bridge100 direct)")
+        stopLockdowndDirect()
         return nil
     }
 

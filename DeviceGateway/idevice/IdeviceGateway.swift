@@ -357,6 +357,77 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
     }
 
+
+    /// Lockdown provider: via local fake usbmuxd when bound-if direct is
+    /// active (FFI then requests each service port through it), else plain
+    /// TCP provider to the endpoint IP.
+    private func makeLockdownProvider(endpoint: String, data: Data) throws -> OpaquePointer {
+        if let muxPort = directUsbmuxdPort {
+            var addr: OpaquePointer? = nil
+            var sockAddr = sockaddr_in()
+            sockAddr.sin_len = __uint8_t(MemoryLayout<sockaddr_in>.size)
+            sockAddr.sin_family = sa_family_t(AF_INET)
+            sockAddr.sin_port = muxPort.bigEndian
+            sockAddr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let addrErr = withUnsafePointer(to: &sockAddr) { ptr in
+                ptr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
+                    idevice_usbmuxd_tcp_addr_new(reboundPtr, socklen_t(MemoryLayout<sockaddr_in>.size), &addr)
+                }
+            }
+            if let addrErr {
+                let msg = getErrorMessage(from: addrErr)
+                safeFreeError(addrErr)
+                throw IdeviceGatewayError(.connectionFailed, reason: "fake usbmuxd addr failed: \(msg)")
+            }
+            guard let addr else {
+                throw IdeviceGatewayError(.connectionFailed, reason: "fake usbmuxd addr was nil")
+            }
+            var provider: OpaquePointer? = nil
+            let provErr = "lockdownd-direct".withCString { udidPtr in
+                usbmuxd_provider_new(addr, 0, udidPtr, 1, MinimuxerConstants.appName, &provider)
+            }
+            if let provErr {
+                let msg = getErrorMessage(from: provErr)
+                safeFreeError(provErr)
+                idevice_usbmuxd_addr_free(addr)
+                throw IdeviceGatewayError(.connectionFailed, reason: "fake usbmuxd provider failed: \(msg)")
+            }
+            guard let provider else {
+                idevice_usbmuxd_addr_free(addr)
+                throw IdeviceGatewayError(.connectionFailed, reason: "fake usbmuxd provider was nil")
+            }
+            debugLog("[IdeviceGateway] lockdown provider via fake usbmuxd 127.0.0.1:\(muxPort) (bound-if direct)")
+            return provider
+        }
+        var tempPairing: OpaquePointer? = nil
+        let parseErr = data.withUnsafeBytes { bytes in
+            idevice_pairing_file_from_bytes(bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt(data.count), &tempPairing)
+        }
+        if let parseErr {
+            let msg = getErrorMessage(from: parseErr)
+            safeFreeError(parseErr)
+            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to parse temporary pairing file: \(msg)")
+        }
+        guard let tempPairing else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "Temporary pairing file was nil")
+        }
+        var provider: OpaquePointer? = nil
+        let provErr = try withSockaddr(ip: endpoint, port: getPort(for: .lockdown)) { address, _ in
+            address.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
+                idevice_tcp_provider_new(reboundPtr, tempPairing, MinimuxerConstants.appName, &provider)
+            }
+        }
+        if let provErr {
+            let msg = getErrorMessage(from: provErr)
+            safeFreeError(provErr)
+            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to create TCP provider: \(msg)")
+        }
+        guard let provider else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "TCP Provider was nil")
+        }
+        return provider
+    }
+
     private func ensureCoreDeviceConnection() throws {
         do {
             let rsdHeartbeatAlive = isCoreDeviceHeartbeatActive()
@@ -387,42 +458,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             ensureLockdownHeartbeatIfNeeded()
 
             debugLog("[SIDESTORE_COREDEVICE] TRANSPORT_CREATE_START endpoint=\(endpoint) port=\(getPort(for: .lockdown))")
-            var providerPairing: OpaquePointer? = nil
-            let parseError = data.withUnsafeBytes { bytes in
-                idevice_pairing_file_from_bytes(
-                    bytes.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                    UInt(data.count),
-                    &providerPairing
-                )
-            }
-            if let parseError {
-                let message = getErrorMessage(from: parseError)
-                idevice_error_free(parseError)
-                throw IdeviceGatewayError(.invalidPairingFile, reason: "Lockdown pairing parse failed: \(message)")
-            }
-            guard let providerPairing else {
-                throw IdeviceGatewayError(.invalidPairingFile, reason: "Lockdown pairing parse returned nil")
-            }
-
-            var pairingConsumed = false
-            defer { if !pairingConsumed { idevice_pairing_file_free(providerPairing) } }
-            var provider: OpaquePointer? = nil
-            var providerError: UnsafeMutablePointer<IdeviceFfiError>? = nil
-            try MinimuxerConstants.appName.withCString { label in
-                try withSockaddr(ip: endpoint, port: getPort(for: .lockdown)) { address, _ in
-                    pairingConsumed = true
-                    providerError = idevice_tcp_provider_new(address, providerPairing, label, &provider)
-                }
-            }
-            // idevice_tcp_provider_new consumes providerPairing for valid address/label inputs.
-            if let providerError {
-                let message = getErrorMessage(from: providerError)
-                idevice_error_free(providerError)
-                throw IdeviceGatewayError(.connectionFailed, reason: "CoreDevice provider creation failed: \(message)")
-            }
-            guard let provider else {
-                throw IdeviceGatewayError(.connectionFailed, reason: "CoreDevice provider creation returned nil")
-            }
+            let provider = try makeLockdownProvider(endpoint: endpoint, data: data)
             coreDeviceProvider = provider
             debugLog("[SIDESTORE_COREDEVICE] PROVIDER_CREATE_PASS")
 
@@ -646,41 +682,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             throw IdeviceGatewayError(.invalidPairingFile, reason: "Lockdown pairing data is unavailable")
         }
 
-        var tempPairing: OpaquePointer? = nil
-        let parseErr = data.withUnsafeBytes { bytes in
-            idevice_pairing_file_from_bytes(
-                bytes.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                UInt(data.count),
-                &tempPairing
-            )
-        }
-        if let parseErr {
-            let message = getErrorMessage(from: parseErr)
-            safeFreeError(parseErr)
-            throw IdeviceGatewayError(.invalidPairingFile, reason: "Lockdown heartbeat pairing parse failed: \(message)")
-        }
-        guard let tempPairing else {
-            throw IdeviceGatewayError(.invalidPairingFile, reason: "Lockdown heartbeat pairing parse returned nil")
-        }
-
-        var pairingConsumed = false
-        defer { if !pairingConsumed { idevice_pairing_file_free(tempPairing) } }
-        var provider: OpaquePointer? = nil
-        var providerErr: UnsafeMutablePointer<IdeviceFfiError>? = nil
-        try MinimuxerConstants.appName.withCString { label in
-            try withSockaddr(ip: endpoint, port: getPort(for: .lockdown)) { address, _ in
-                pairingConsumed = true
-                providerErr = idevice_tcp_provider_new(address, tempPairing, label, &provider)
-            }
-        }
-        if let providerErr {
-            let message = getErrorMessage(from: providerErr)
-            safeFreeError(providerErr)
-            throw IdeviceGatewayError(.connectionFailed, reason: "Lockdown heartbeat provider failed: \(message)")
-        }
-        guard let provider else {
-            throw IdeviceGatewayError(.connectionFailed, reason: "Lockdown heartbeat provider returned nil")
-        }
+        let provider = try makeLockdownProvider(endpoint: endpoint, data: data)
         defer { idevice_provider_free(provider) }
 
         var client: OpaquePointer? = nil
@@ -1132,47 +1134,16 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 Thread.sleep(forTimeInterval: 0.15)
             }
 
-            var tempPairingFile: OpaquePointer? = nil
-            let parseErr = pairingFileData.withUnsafeBytes { buf in
-                return idevice_pairing_file_from_bytes(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt(pairingFileData.count), &tempPairingFile)
-            }
-            if let parseErr = parseErr {
-                let msg = self.getErrorMessage(from: parseErr)
-                debugLog("[IdeviceGateway] error: Failed to parse temporary pairing file: \(msg)")
-                defer { safeFreeError(parseErr) }
-                throw IdeviceGatewayError(.connectionFailed, reason: "Failed to parse temporary pairing file: \(msg)")
-            }
-            guard let tempPairingFile = tempPairingFile else {
-                throw IdeviceGatewayError(.connectionFailed, reason: "Temporary pairing file was nil")
-            }
-
-            var provider: OpaquePointer? = nil
-            let provErr = try withSockaddr(ip: deviceEndpointIp, port: getPort(for: .lockdown)) { sockaddrPtr, _ in
-                sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
-                    return idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
-                }
-            }
-            if let provErr = provErr {
-                let msg = self.getErrorMessage(from: provErr)
-                debugLog("[IdeviceGateway] error: Failed to create TCP provider: \(msg)")
-                defer { safeFreeError(provErr) }
-                let error = IdeviceGatewayError(.connectionFailed, reason: "Failed to create TCP provider: \(msg)")
-                lastAttemptError = error
-                if attempt < maxAttempts && isTransientServiceFailureMessage(msg) {
+            let provider: OpaquePointer
+            do {
+                provider = try makeLockdownProvider(endpoint: deviceEndpointIp, data: pairingFileData)
+            } catch let gwErr as IdeviceGatewayError {
+                lastAttemptError = gwErr
+                if attempt < maxAttempts && isTransientServiceFailureMessage(gwErr.reason) {
                     stopLockdownHeartbeat()
                     continue
                 }
-                throw error
-            }
-            guard let provider = provider else {
-                debugLog("[IdeviceGateway] error: TCP Provider was nil")
-                let error = IdeviceGatewayError(.connectionFailed, reason: "TCP Provider was nil")
-                lastAttemptError = error
-                if attempt < maxAttempts {
-                    stopLockdownHeartbeat()
-                    continue
-                }
-                throw error
+                throw gwErr
             }
             var providerToFree: OpaquePointer? = provider
             defer {
@@ -2256,36 +2227,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             throw IdeviceGatewayError(.connectionFailed, reason: "pairingFileData is nil")
         }
 
-        var tempPairingFile: OpaquePointer? = nil
-        let parseErr = pairingFileData.withUnsafeBytes { buf in
-            return idevice_pairing_file_from_bytes(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt(pairingFileData.count), &tempPairingFile)
-        }
-        if let parseErr = parseErr {
-            let msg = self.getErrorMessage(from: parseErr)
-            debugLog("[IdeviceGateway] error: Failed to parse temporary pairing file: \(msg)")
-            defer { safeFreeError(parseErr) }
-            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to parse temporary pairing file: \(msg)")
-        }
-        guard let tempPairingFile = tempPairingFile else {
-            throw IdeviceGatewayError(.connectionFailed, reason: "Temporary pairing file was nil")
-        }
-
-        verboseLog("[IdeviceGateway] creating TCP provider to \(deviceEndpointIp):\(MinimuxerConstants.lockdowndPort)...")
-        var provider: OpaquePointer? = nil
-        let provErr = try withSockaddr(ip: deviceEndpointIp, port: MinimuxerConstants.lockdowndPort) { sockaddrPtr, _ in
-            sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
-                return idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
-            }
-        }
-        if let provErr = provErr {
-            debugLog("[IdeviceGateway] error: Failed to create TCP provider")
-            defer { safeFreeError(provErr) }
-            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to create TCP provider")
-        }
-        guard let provider = provider else {
-            debugLog("[IdeviceGateway] error: TCP Provider was nil")
-            throw IdeviceGatewayError(.connectionFailed, reason: "TCP Provider was nil")
-        }
+        let provider = try makeLockdownProvider(endpoint: deviceEndpointIp, data: pairingFileData)
 
         var providerToFree: OpaquePointer? = provider
         defer {

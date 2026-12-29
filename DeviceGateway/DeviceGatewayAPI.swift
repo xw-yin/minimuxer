@@ -41,6 +41,7 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
     func start(pairingFileContent: String, preferred: PairingProtocol?) async throws
     func stop() async throws
     func setDeviceEndpointIp(_ ip: String?)
+    func setDirectUsbmuxdPort(_ port: UInt16?)
     func setLogging(_ enabled: Bool)
 
     func fetchUDID() async throws -> String

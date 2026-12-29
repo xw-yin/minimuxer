@@ -33,6 +33,9 @@ open class BaseDeviceGateway: @unchecked Sendable {
     }
 
     public package(set) var deviceEndpointIp: String? = nil
+    /// Local fake-usbmuxd port for lockdownd bound-if direct; when set,
+    /// lockdown providers go through it instead of plain TCP dials.
+    public package(set) var directUsbmuxdPort: UInt16? = nil
     public package(set) var isInitialized: Bool = false
     private var protocolPorts: [PairingProtocol: UInt16] = [:]
 
@@ -76,6 +79,13 @@ open class BaseDeviceGateway: @unchecked Sendable {
             return
         }
         deviceEndpointIp = ip
+        invalidateConnection()
+    }
+
+    open func setDirectUsbmuxdPort(_ port: UInt16?) {
+        guard directUsbmuxdPort != port else { return }
+        debugLog("[\(logTag)] setDirectUsbmuxdPort(\(port.map(String.init) ?? "nil")) called")
+        directUsbmuxdPort = port
         invalidateConnection()
     }
 
