@@ -213,11 +213,12 @@ actor DeviceConnectionManager {
                 // needs proper testing on device
                 interfacesCache = NetworkIfaceScanner.scan(quiet: quietScan)
 
-                let candidates = Self.wifiDirectCandidates(from: interfacesCache)
+                let directCandidates = Self.wifiDirectCandidateInterfaces(from: interfacesCache)
+                let candidates = directCandidates.map { $0.ip }
                 directCandidateCount = candidates.count
                 debugLog("[minimuxer] wifi-direct: local candidates=\(candidates.count) servicePort=\(gateway.servicePort) pairing=\(gateway.pairingFileType)")
                 if gateway.pairingFileType == .lockdown {
-                    wifiDirectIp = resolveLockdowndDirect(candidates: candidates)
+                    wifiDirectIp = resolveLockdowndDirect(candidates: directCandidates)
                 } else {
                     wifiDirectIp = await firstReachable(eligibleDirectPeers(candidates))
                 }
@@ -259,8 +260,11 @@ actor DeviceConnectionManager {
                     overrideReachable: isOverridePeerIpReachable
                 )
                 if effectivePeerIsWifiDirect, let peer = effectivePeerIp {
+                    let iface = directCandidates.first { $0.ip == peer }?.iface.lowercased() ?? ""
+                    let viaHotspot = iface.hasPrefix("bridge") || iface.hasPrefix("ap")
                     directChannel = gateway.pairingFileType == .lockdown
-                        ? "lockdownd 直连（\(peer)）" : "Wi-Fi 直连（\(peer)）"
+                        ? (viaHotspot ? "lockdownd 热点直连（\(peer)）" : "lockdownd 直连（\(peer)）")
+                        : "Wi-Fi 直连（\(peer)）"
                 } else {
                     directChannel = isEffectivePeerReachable ? "回环隧道（utun）" : nil
                 }
@@ -327,17 +331,35 @@ actor DeviceConnectionManager {
     /// so a local forwarder endpoint (127.0.0.1) can never carry those
     /// connections; if plain is unreachable, fall back to the utun tunnel.
     /// Returns effective endpoint IP, or nil to fall back.
-    private func resolveLockdowndDirect(candidates: [String]) -> String? {
-        let v4 = candidates.filter { !$0.contains(":") && !$0.hasPrefix("127.") && !$0.hasPrefix("169.254.") }
+    struct DirectCandidate: Equatable, Sendable {
+        let ip: String
+        let iface: String
+    }
+
+    private func resolveLockdowndDirect(candidates: [DirectCandidate]) -> String? {
+        // en0 (Wi-Fi) first, then the personal-hotspot bridge (bridge100/ap*):
+        // on cellular there is no en0 address, but with Personal Hotspot on,
+        // bridge100 carries a non-loopback IPv4 that passes the iOS peer
+        // check, so lockdownd direct works without Wi-Fi or a loopback VPN.
+        let v4 = candidates.filter { !$0.ip.contains(":") && !$0.ip.hasPrefix("127.") && !$0.ip.hasPrefix("169.254.") }
         gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
-        for ip in v4 {
-            if NetworkUtils.testTCP(ip: ip, port: MinimuxerConstants.lockdowndPort, timeoutMs: deviceProbeTimeout) {
-                debugLog("[minimuxer] lockdownd-direct: plain connect \(ip):62078 reachable")
-                return ip
-            }
-            debugLog("[minimuxer] lockdownd-direct: plain connect \(ip):62078 unreachable")
+        if v4.isEmpty {
+            debugLog("[minimuxer] lockdownd-direct: no en0/bridge candidate address; on cellular turn on Personal Hotspot, falling back to loopback tunnel")
+            return nil
         }
-        debugLog("[minimuxer] lockdownd-direct: plain direct unreachable, falling back to loopback tunnel")
+        for candidate in v4 {
+            // Bind the source to the candidate interface address: an
+            // auto-selected loopback source is rejected by peer checks.
+            let err = NetworkUtils.testTCP(ip: candidate.ip, port: MinimuxerConstants.lockdowndPort,
+                                           timeoutMs: deviceProbeTimeout, sourceIp: candidate.ip)
+            if err == 0 {
+                debugLog("[minimuxer] lockdownd-direct: plain connect \(candidate.ip):62078 via \(candidate.iface) reachable")
+                return candidate.ip
+            }
+            let kind = err == ECONNREFUSED ? "not listening" : (err == ETIMEDOUT ? "peer check/AP isolation/no hotspot" : (err == EACCES || err == EPERM ? "sandbox blocked" : "errno \(err)"))
+            debugLog("[minimuxer] lockdownd-direct: plain connect \(candidate.ip):62078 via \(candidate.iface) unreachable (\(kind))")
+        }
+        debugLog("[minimuxer] lockdownd-direct: plain direct unreachable, falling back to loopback tunnel (cellular: turn on Personal Hotspot for bridge100 direct)")
         return nil
     }
 
@@ -363,6 +385,10 @@ actor DeviceConnectionManager {
     // personal-hotspot bridge, then other wired en* interfaces. Tunnel,
     // cellular, loopback and AWDL interfaces are never direct candidates.
     static func wifiDirectCandidates(from interfaces: Set<NetInfo>) -> [String] {
+        wifiDirectCandidateInterfaces(from: interfaces).map { $0.ip }
+    }
+
+    static func wifiDirectCandidateInterfaces(from interfaces: Set<NetInfo>) -> [DirectCandidate] {
         func priority(_ name: String) -> Int? {
             let lower = name.lowercased()
             if lower == "en0" { return 0 }
@@ -373,14 +399,14 @@ actor DeviceConnectionManager {
         let ordered = interfaces.filter { !($0 is TunnelNetInfo) && $0.isUp && priority($0.name) != nil }
             .sorted { (priority($0.name) ?? 3, $0.name) < (priority($1.name) ?? 3, $1.name) }
         var seen = Set<String>()
-        var result = [String]()
+        var result = [DirectCandidate]()
         for info in ordered {
             let addresses = info.interfaceAddresses
             let v4 = addresses.v4.map { $0.host }.filter { $0 != "0.0.0.0" }
             let v6 = addresses.v6.filter { $0 != "::" && $0 != "::1" }.map { ip in
                 ip.lowercased().hasPrefix("fe80:") ? ip + "%" + info.name : ip
             }
-            for ip in v4 + v6 where seen.insert(ip).inserted { result.append(ip) }
+            for ip in v4 + v6 where seen.insert(ip).inserted { result.append(DirectCandidate(ip: ip, iface: info.name)) }
         }
         return result
     }

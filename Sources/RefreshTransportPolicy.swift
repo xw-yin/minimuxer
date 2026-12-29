@@ -36,10 +36,10 @@ public enum RefreshTransportPolicy {
             // wifiDirect + classic lockdown record: lockdownd direct dial
             // (refresh/install only; JIT still needs RSD over loopback).
             if mode == .wifiDirect && pairing == .lockdown {
-                return .init(transport: .lockdownLegacy, reason: "Lockdownd direct over Wi-Fi (no loopback); JIT requires RSD/loopback")
+                return .init(transport: .lockdownLegacy, reason: "Lockdownd direct over en0/hotspot bridge (no loopback); JIT requires RSD/loopback")
             }
             guard pairing == .rppairing else {
-                return .init(transport: .unavailable, reason: "iOS 17.0+ requires Remote Pairing (rppairing); Lockdown is not supported on iOS 17+")
+                return .init(transport: .unavailable, reason: "iOS 17.0+ loopback requires Remote Pairing (rppairing); classic Lockdown record is used only by wifiDirect lockdownd direct")
             }
             return .init(transport: .remotePairing, reason: mode == .wifiDirect ? "RemotePairing over Wi-Fi direct (experiment)" : "RemotePairing over local VPN")
         } else {

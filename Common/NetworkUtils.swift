@@ -9,15 +9,24 @@
 import Foundation
 
 public enum NetworkUtils {
-    // Probes whether a TCP port is open on IPv4 or IPv6 with a timeout
+    // Probes whether a TCP port is open on IPv4 or IPv6 with a timeout.
+    // sourceIp (IPv4 only) binds the local address before connecting: for
+    // lockdownd direct the source must be the en0/bridge100 address, not
+    // loopback, or iOS peer checks reject the connection. Returns errno
+    // (0 = connected) via the bound-source variant below.
     public static func testTCP(ip: String, port: UInt16, timeoutMs: Int = MinimuxerConstants.defaultTCPProbeTimeoutMs) -> Bool {
+        testTCP(ip: ip, port: port, timeoutMs: timeoutMs, sourceIp: nil) == 0
+    }
+
+    @discardableResult
+    public static func testTCP(ip: String, port: UInt16, timeoutMs: Int = MinimuxerConstants.defaultTCPProbeTimeoutMs, sourceIp: String?) -> Int32 {
         guard !ip.isEmpty else {
             verboseLog("[minimuxer] [net] testTCP empty IP address")
-            return false
+            return EINVAL
         }
         guard !ip.contains("/") else {
             verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) invalid IP format (contains subnet/CIDR slash)")
-            return false
+            return EINVAL
         }
 
         let startTime = CFAbsoluteTimeGetCurrent()
@@ -43,7 +52,7 @@ public enum NetworkUtils {
 
             guard inet_pton(AF_INET6, cleanIp, &addr6.sin6_addr) == 1 else {
                 verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) invalid IPv6 address")
-                return false
+                return EINVAL
             }
             #if os(macOS) || os(iOS)
             addr6.sin6_len = __uint8_t(MemoryLayout<sockaddr_in6>.size)
@@ -53,7 +62,7 @@ public enum NetworkUtils {
         } else {
             guard inet_pton(AF_INET, ip, &addr4.sin_addr) == 1 else {
                 verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) invalid IPv4 address")
-                return false
+                return EINVAL
             }
             addr4.sin_family = sa_family_t(AF_INET)
             addr4.sin_port = port.bigEndian
@@ -63,9 +72,25 @@ public enum NetworkUtils {
         let fd = socket(family, SOCK_STREAM, 0)
         guard fd >= 0 else {
             verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) socket creation failed (errno=\(errno))")
-            return false
+            return errno
         }
         defer { close(fd) }
+
+        if let sourceIp, !isIPv6 {
+            var src = sockaddr_in()
+            guard inet_pton(AF_INET, sourceIp, &src.sin_addr) == 1 else { return EINVAL }
+            src.sin_family = sa_family_t(AF_INET)
+            src.sin_port = 0
+            let bindResult = withUnsafePointer(to: &src) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if bindResult != 0 {
+                verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) bind source \(sourceIp) failed (errno=\(errno))")
+                return errno
+            }
+        }
 
         // Non-blocking mode
         let flags = fcntl(fd, F_GETFL, 0)
@@ -98,11 +123,11 @@ public enum NetworkUtils {
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLen)
             let isSuccess = socketError == 0
             verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) -> \(isSuccess ? "connected" : "socket error \(socketError)") (took \(elapsedMs)ms)")
-            return isSuccess
+            return isSuccess ? 0 : socketError
         }
 
         let reason = result == 0 ? "timed out (\(timeoutMs)ms)" : "poll error (result=\(result), revents=0x\(String(pfd.revents, radix: 16)))"
         verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) -> failed: \(reason) (took \(elapsedMs)ms)")
-        return false
+        return result == 0 ? ETIMEDOUT : EIO
     }
 }
