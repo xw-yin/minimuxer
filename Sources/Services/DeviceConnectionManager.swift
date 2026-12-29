@@ -45,7 +45,6 @@ actor DeviceConnectionManager {
     var effectivePeerIsWifiDirect = false
 
     private var failedDirectPeers: [String: Date] = [:]
-    private var lockdowndForwarder: LockdowndForwarder?
     private(set) var directChannel: String?
 
     func rejectDirectPeer(_ ip: String) -> Bool {
@@ -135,6 +134,8 @@ actor DeviceConnectionManager {
         switch connectionMode {
             case .notConfigured:
                 debugLog("[minimuxer] [iface] connection mode not configured. skipping refresh...")
+                directChannel = nil
+                connectionConfigCache?.setDirectChannel?(nil)
                 return false
             
             case .localVPN:
@@ -161,6 +162,8 @@ actor DeviceConnectionManager {
                 overridePeerIp = (rawOverrideIp?.isEmpty ?? true) ? nil : rawOverrideIp
                 isOverridePeerIpReachable = await tcpProbe(overridePeerIp)
             
+                directChannel = (isDerivedPeerIpReachable || isOverridePeerIpReachable) ? "回环隧道（utun）" : nil
+                connectionConfigCache?.setDirectChannel?(directChannel)
                 let isOverrideIpUnchanged = lastOverrideIp == overridePeerIp
                 let isDerivedIpUnchanged = lastDerivedPeer == derivedPeerIp && lastDerivedPeerMask == derivedPeerSubnetMask
                 let isReportedIpUnchanged = lastReportedPeer == reportedPeerIp
@@ -255,6 +258,13 @@ actor DeviceConnectionManager {
                     tunnel: vpnIface?.interfaceAddresses.v4.first, peerMask: derivedPeerSubnetMask,
                     overrideReachable: isOverridePeerIpReachable
                 )
+                if effectivePeerIsWifiDirect, let peer = effectivePeerIp {
+                    directChannel = gateway.pairingFileType == .lockdown
+                        ? "lockdownd 直连（\(peer)）" : "Wi-Fi 直连（\(peer)）"
+                } else {
+                    directChannel = isEffectivePeerReachable ? "回环隧道（utun）" : nil
+                }
+                connectionConfigCache?.setDirectChannel?(directChannel)
                 if lastConnectionMode == connectionMode && lastDirectDisplay == display {
                     debugLog("[minimuxer] [iface] wifi-direct: unchanged addresses and route")
                     return false
@@ -268,8 +278,6 @@ actor DeviceConnectionManager {
                 connectionConfigCache?.setTunnelPeerReachable(isEffectivePeerReachable)
                 connectionConfigCache?.setOverrideTunnelPeerReachable(isOverridePeerIpReachable)
                 connectionConfigCache?.setRemoteReachable(false)
-                if !effectivePeerIsWifiDirect { directChannel = isEffectivePeerReachable ? "回环隧道（utun）" : nil }
-                connectionConfigCache?.setDirectChannel?(directChannel)
 
                 debugLog("""
                 [minimuxer] [iface] refresh - wifi-direct experiment
@@ -283,6 +291,8 @@ actor DeviceConnectionManager {
                 let rawServerIp = connectionConfigCache?.getRemoteServerIp()
                 let serverIp = (rawServerIp?.isEmpty ?? true) ? nil : rawServerIp
                 let reachable = await tcpProbe(serverIp)
+                directChannel = reachable ? "远程服务器" : nil
+                connectionConfigCache?.setDirectChannel?(directChannel)
                 if self.lastConnectionMode == connectionMode && serverIp == remoteServerIp && reachable == isRemoteServerIpReachable {
                     debugLog("[minimuxer] [iface] no remote server state changes detected, skipping refresh")
                     return false
@@ -312,39 +322,22 @@ actor DeviceConnectionManager {
         }
     }
 
-    /// Lockdownd direct: plain self-connect first (services then connect
-    /// plainly too), else lo0-bound mapped dial via local forwarder.
-    /// Returns effective endpoint IP, or nil to fall back to utun.
+    /// Lockdownd direct: plain connect to the device's own LAN address
+    /// only. The FFI dials the endpoint IP on fixed/dynamic service ports,
+    /// so a local forwarder endpoint (127.0.0.1) can never carry those
+    /// connections; if plain is unreachable, fall back to the utun tunnel.
+    /// Returns effective endpoint IP, or nil to fall back.
     private func resolveLockdowndDirect(candidates: [String]) -> String? {
         let v4 = candidates.filter { !$0.contains(":") && !$0.hasPrefix("127.") && !$0.hasPrefix("169.254.") }
+        gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
         for ip in v4 {
             if NetworkUtils.testTCP(ip: ip, port: MinimuxerConstants.lockdowndPort, timeoutMs: deviceProbeTimeout) {
                 debugLog("[minimuxer] lockdownd-direct: plain connect \(ip):62078 reachable")
-                gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
-                directChannel = "lockdownd 直连（\(ip)）"
                 return ip
             }
-            debugLog("[minimuxer] lockdownd-direct: plain connect \(ip):62078 unreachable, trying lo0-bound dial")
+            debugLog("[minimuxer] lockdownd-direct: plain connect \(ip):62078 unreachable")
         }
-        for ip in v4 {
-            let err = LockdowndDirect.probe(sourceV4: ip, port: MinimuxerConstants.lockdowndPort,
-                                            timeoutMs: max(deviceProbeTimeout, 1000))
-            guard err == 0 else { continue }
-            if lockdowndForwarder?.sourceV4 != ip {
-                lockdowndForwarder?.stop()
-                lockdowndForwarder = LockdowndForwarder(sourceV4: ip)
-            }
-            guard let forwarder = lockdowndForwarder, forwarder.start() else {
-                debugLog("[minimuxer] lockdownd-direct: forwarder failed to start")
-                continue
-            }
-            gateway.setPort(forwarder.port, for: .lockdown)
-            directChannel = "lockdownd 直连转发（源 \(ip)，探活 ok）"
-            return "127.0.0.1"
-        }
-        directChannel = nil
-        gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
-        debugLog("[minimuxer] lockdownd-direct: all candidates failed, falling back to loopback tunnel")
+        debugLog("[minimuxer] lockdownd-direct: plain direct unreachable, falling back to loopback tunnel")
         return nil
     }
 

@@ -358,15 +358,34 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         }
         await self.network.start()
 
+        // wifiDirect prefers the classic lockdown record for lockdownd
+        // direct; every other mode prefers rppairing when the record
+        // carries it. Infer from mode + content so toggling wifiDirect
+        // and reinitializing pairing data switches protocol without an
+        // app restart (a stored preferred from the previous mode, or the
+        // parser's iOS 17+ rppairing default, must not pin the old one).
+        var effectivePreferred = preferred
+        if connectionMode == .wifiDirect {
+            if (try? PairingFileParser.parse(content: pairingFile, preferred: .lockdown)) != nil {
+                effectivePreferred = .lockdown
+            } else if effectivePreferred == .lockdown {
+                effectivePreferred = nil
+            }
+        } else if #available(iOS 17.0, tvOS 17.0, macOS 14.0, *),
+                  (try? PairingFileParser.parse(content: pairingFile, preferred: .rppairing)) != nil {
+            effectivePreferred = .rppairing
+        }
+        debugLog("[minimuxer] start: mode=\(connectionMode) preferredPairing=\(String(describing: effectivePreferred))")
+
         // actor serialization scope
         await state.with{
             $0.status = .inprogress     // mark inprogress
             $0.lastDocsPath = mountPath // record the mountPath
-            $0.preferredProtocol = preferred
+            $0.preferredProtocol = effectivePreferred
         }
         // let idevice initialize its state
         try await runWithChecks("while starting gateway", catchAll: { .invalidPairing(protocol: self.activeProtocol, reason: $0) }) {
-            try await self.gateway.start(pairingFileContent: pairingFile, preferred: preferred)
+            try await self.gateway.start(pairingFileContent: pairingFile, preferred: effectivePreferred)
         }
         if self.gateway.requiresUsbmuxd {
             await configureRefreshTransport()
