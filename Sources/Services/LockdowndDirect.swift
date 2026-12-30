@@ -213,6 +213,16 @@ final class LockdowndFakeUsbmuxd: @unchecked Sendable {
         return writeAll(fd, packet)
     }
 
+    /// String value from the lockdown pairing record plist (UDID,
+    /// SystemBUID), parsed fresh so a reloaded record is picked up.
+    private func pairingValue(_ key: String) -> String? {
+        guard let data = pairingDataProvider(),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let dict = plist as? [String: Any],
+              let value = dict[key] as? String, !value.isEmpty else { return nil }
+        return value
+    }
+
     private func handle(_ client: Int32) {
         defer { close(client) }
         while let header = readExact(client, 16) {
@@ -224,9 +234,18 @@ final class LockdowndFakeUsbmuxd: @unchecked Sendable {
                   let messageType = dict["MessageType"] as? String else { return }
             switch messageType {
             case "ListDevices":
+                // Real UDID from the pairing record, same source as
+                // UsbmuxdProxyServer; lockdownd may validate it (and the
+                // SystemBUID below) at StartSession.
+                guard let udid = pairingValue("UDID") else {
+                    debugLog("[minimuxer] lockdownd-direct: pairing record missing UDID, ListDevices empty")
+                    guard sendPlist(client, ["DeviceList": [[String: Any]]()], tag: tag) else { return }
+                    continue
+                }
+                debugLog("[minimuxer] lockdownd-direct: ListDevices using pairing-record UDID (…\(udid.suffix(4)))")
                 let device: [String: Any] = [
                     "DeviceID": 1,
-                    "Properties": ["ConnectionType": "USB", "SerialNumber": "lockdownd-direct"],
+                    "Properties": ["ConnectionType": "USB", "SerialNumber": udid],
                 ]
                 guard sendPlist(client, ["DeviceList": [device]], tag: tag) else { return }
             case "ReadPairRecord":
@@ -236,7 +255,9 @@ final class LockdowndFakeUsbmuxd: @unchecked Sendable {
                 }
                 guard sendPlist(client, ["PairRecordData": data], tag: tag) else { return }
             case "ReadBUID":
-                guard sendPlist(client, ["BUID": "lockdownd-direct"], tag: tag) else { return }
+                let buid = pairingValue("SystemBUID") ?? "00000000-0000-0000-0000-000000000000"
+                debugLog("[minimuxer] lockdownd-direct: ReadBUID using pairing-record SystemBUID (…\(buid.suffix(4)))")
+                guard sendPlist(client, ["BUID": buid], tag: tag) else { return }
             case "Connect":
                 // PortNumber arrives byte-swapped (client sends port.to_be()).
                 let raw = (dict["PortNumber"] as? NSNumber)?.uint32Value ?? 0

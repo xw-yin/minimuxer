@@ -382,8 +382,15 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             guard let addr else {
                 throw IdeviceGatewayError(.connectionFailed, reason: "fake usbmuxd addr was nil")
             }
+            // Real UDID from the pairing record, same source as
+            // UsbmuxdProxyServer; lockdownd may validate it at StartSession.
+            let pairingDict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
+            guard let udid = pairingDict?["UDID"] as? String, !udid.isEmpty else {
+                idevice_usbmuxd_addr_free(addr)
+                throw IdeviceGatewayError(.connectionFailed, reason: "pairing record missing UDID for fake usbmuxd provider")
+            }
             var provider: OpaquePointer? = nil
-            let provErr = "lockdownd-direct".withCString { udidPtr in
+            let provErr = udid.withCString { udidPtr in
                 usbmuxd_provider_new(addr, 0, udidPtr, 1, MinimuxerConstants.appName, &provider)
             }
             if let provErr {
