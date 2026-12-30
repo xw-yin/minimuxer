@@ -148,6 +148,15 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
     }
 
+    public override func setDirectUsbmuxdPort(_ port: UInt16?) {
+        withFFIDispatchSync {
+            guard self.directUsbmuxdPort != port else { return }
+            debugLog("[IdeviceGateway] setDirectUsbmuxdPort(\(port.map(String.init) ?? "nil")) called")
+            self.directUsbmuxdPort = port
+            self.invalidateConnection()
+        }
+    }
+
     public func beginTransportBatch() async {
         try? await withFFIDispatch {
             self.batchCount += 1
@@ -1143,6 +1152,9 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
             let provider: OpaquePointer
             do {
+                if directUsbmuxdPort != nil && serviceName != "heartbeat" && serviceName != "lockdownd" {
+                    ensureLockdownHeartbeatIfNeeded()
+                }
                 provider = try makeLockdownProvider(endpoint: deviceEndpointIp, data: pairingFileData)
             } catch let gwErr as IdeviceGatewayError {
                 lastAttemptError = gwErr
@@ -1240,13 +1252,8 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         debugLog("[IdeviceGateway] getLockdownValue(key: \(key)) started, mode = .\(pairingFileType)")
         try verifyInitialized()
 
-        return try performWithEitherService(
-            connectRP: lockdownd_connect_rsd,
-            connectLockdown: lockdownd_connect,
-            cleanup: lockdownd_client_free,
-            serviceName: "lockdownd"
-        ) { client in
-            if self.pairingFileType == .lockdown && !self.usesCoreDevice, let pairingFileData = self.pairingFileData {
+        func queryValue(_ client: OpaquePointer, startSession: Bool) throws -> String {
+            if startSession, let pairingFileData = self.pairingFileData {
                 var pf: OpaquePointer? = nil
                 let parseErr = pairingFileData.withUnsafeBytes { buf in
                     idevice_pairing_file_from_bytes(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt(pairingFileData.count), &pf)
@@ -1299,6 +1306,40 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             }
             verboseLog("[IdeviceGateway] getLockdownValue returned: \(val)")
             return val
+        }
+
+        // Outside a transport batch, verify pairing directly over lockdownd
+        // without spinning up a full CoreDeviceProxy/RSD tunnel for readiness checks.
+        let useLightweightLockdown = self.usesCoreDevice
+            && self.batchCount == 0
+            && !(self.adapter != nil && self.handshake != nil && self.isCoreDeviceHeartbeatActive())
+        if pairingFileType == .rppairing {
+            return try performWithService(
+                connect: lockdownd_connect_rsd,
+                cleanup: lockdownd_client_free,
+                serviceName: "lockdownd"
+            ) { try queryValue($0, startSession: false) }
+        } else if usesCoreDevice && !useLightweightLockdown {
+            do {
+                return try performWithService(
+                    connect: lockdownd_connect_rsd,
+                    cleanup: lockdownd_client_free,
+                    serviceName: "lockdownd"
+                ) { try queryValue($0, startSession: false) }
+            } catch let gwErr as IdeviceGatewayError where pairingFileType == .lockdown && isTransientServiceFailureMessage(gwErr.reason) {
+                debugLog("[SIDESTORE_COREDEVICE] CoreDevice RSD lockdownd failed (\(gwErr.reason)); trying Lockdown TCP service")
+                return try performWithTcpService(
+                    connect: lockdownd_connect,
+                    cleanup: lockdownd_client_free,
+                    serviceName: "lockdownd"
+                ) { try queryValue($0, startSession: true) }
+            }
+        } else {
+            return try performWithTcpService(
+                connect: lockdownd_connect,
+                cleanup: lockdownd_client_free,
+                serviceName: "lockdownd"
+            ) { try queryValue($0, startSession: true) }
         }
     }
 
@@ -2002,7 +2043,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         debugLog("[IdeviceGateway] debugApp() called, appId: \(appId), mode: .\(pairingFileType)")
         try verifyInitialized()
 
-        if pairingFileType == .lockdown {
+        if pairingFileType == .lockdown && !usesCoreDevice {
             verboseLog("[IdeviceGateway] debugApp() attempting legacy lockdownd debugserver via launchAppPre17")
             try launchAppPre17(appId: appId)
         } else {
@@ -2041,7 +2082,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private func syncDebugProcess(pid: UInt32) throws {
         debugLog("[IdeviceGateway] debugProcess() called, pid: \(pid), mode: .\(pairingFileType)")
         try verifyInitialized()
-        if pairingFileType == .rppairing {
+        if pairingFileType == .rppairing || usesCoreDevice {
             try performWithService(
                 connect: debug_proxy_connect_rsd,
                 cleanup: debug_proxy_free,
@@ -2053,7 +2094,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 }
             }
         } else {
-            throw IdeviceGatewayError(.unsupportedOperation, reason: "Attaching to process by PID is only supported in .rppairing mode")
+            throw IdeviceGatewayError(.unsupportedOperation, reason: "Attaching to process by PID is only supported in .rppairing or CoreDevice mode")
         }
     }
 

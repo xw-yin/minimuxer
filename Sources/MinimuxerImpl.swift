@@ -104,7 +104,9 @@ final internal class MinimuxerImpl: MinimuxerAPI {
 
     func bindConnectionConfig(_ binding: ConnectionConfigBinding) async {
         await self.connectionManager.bindConnectionConfig(binding)
-        await self.network.refreshEndpoint()
+        if isPairingFileLoaded {
+            await self.network.refreshEndpoint()
+        }
     }
     
     @discardableResult
@@ -175,7 +177,7 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         if transportDecision.transport == .coreDevice {
             verboseLog("[SIDESTORE_COREDEVICE] LOCALVPN_UTUN_ACCEPTED transport=lockdown-coredevice")
             // Network-change UI checks must not start CoreDevice/signing work.
-            if !gateway.hasActiveTransportBatch { return .success(false) }
+            if earlyConnectionMode != .wifiDirect && !gateway.hasActiveTransportBatch { return .success(false) }
         }
 
         // check connection mode
@@ -356,7 +358,6 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         if DeviceConnectionMode.notConfigured == connectionMode {
             throw connectionNotConfiguredError()
         }
-        await self.network.start()
 
         // wifiDirect prefers the classic lockdown record for lockdownd
         // direct; every other mode prefers rppairing when the record
@@ -387,8 +388,13 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         try await runWithChecks("while starting gateway", catchAll: { .invalidPairing(protocol: self.activeProtocol, reason: $0) }) {
             try await self.gateway.start(pairingFileContent: pairingFile, preferred: effectivePreferred)
         }
+        // Start observing and resolve the endpoint strictly after the gateway
+        // knows pairingFileType so lockdownd-direct launches its fake usbmuxd
+        // instead of probing the wrong protocol port (49152).
+        await self.network.start()
+        await self.network.refreshEndpoint()
+        await configureRefreshTransport()
         if self.gateway.requiresUsbmuxd {
-            await configureRefreshTransport()
             // retarget usbmuxd to our fake usbmuxd server (over network)
             retargetUsbmuxdAddr()
             // start our fake usbmuxd server for clients if required
@@ -414,6 +420,8 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         if self.gateway.requiresUsbmuxd {
             await self.proxyServer.stop()
         }
+        await self.connectionManager.stopLockdowndDirect()
+        await self.endpoint.clear()
         try await runWithChecks("while stopping gateway", catchAll: MinimuxerError.close) {
             try await self.gateway.stop()
         }
@@ -424,13 +432,13 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
     
     private func restartWith(pairingFile: String, op: String) async throws(MinimuxerError) {
-        let (mountPath, preferred) = await state.with { ($0.lastDocsPath, $0.preferredProtocol) }
+        let mountPath = await state.with { $0.lastDocsPath }
         guard let mountPath else {
             let activeProtocol = self.gateway.pairingFileType
             throw MinimuxerError.mount(protocol: activeProtocol, reason: "start() should be invoked before requesting \(op). cause: lastDocsPath is nil")
         }
         try await stop()
-        try await start(pairingFile: pairingFile, mountPath: mountPath, preferred: preferred)
+        try await start(pairingFile: pairingFile, mountPath: mountPath, preferred: nil)
     }
 
     func restart() async throws(MinimuxerError) {

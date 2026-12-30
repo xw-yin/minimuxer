@@ -50,10 +50,10 @@ actor DeviceConnectionManager {
     private(set) var directChannel: String?
 
     func rejectDirectPeer(_ ip: String) -> Bool {
-        guard getPreferredConnectionMode() == .wifiDirect, gateway.pairingFileType == .rppairing,
+        guard getPreferredConnectionMode() == .wifiDirect,
               effectivePeerIsWifiDirect, effectivePeerIp == ip else { return false }
         failedDirectPeers[ip] = Date().addingTimeInterval(60)
-        debugLog("[minimuxer] wifi-direct: RemotePairing failed after TCP success, reselecting endpoint")
+        debugLog("[minimuxer] wifi-direct: handshake failed after probe success (pairing=.\(gateway.pairingFileType)), reselecting endpoint")
         return true
     }
 
@@ -68,6 +68,8 @@ actor DeviceConnectionManager {
     }
 
     private let lock = NSLock()
+    private var lockdowndDirectMode: LockdowndDirect.DialMode?
+    private var lastDirectPairingProtocol: PairingProtocol?
     private nonisolated(unsafe) var cachedDeviceProbeTimeout: Int
 
     nonisolated var deviceProbeTimeout: Int {
@@ -234,6 +236,23 @@ actor DeviceConnectionManager {
                 let candidates = directCandidates.map { $0.ip }
                 directCandidateCount = candidates.count
                 debugLog("[minimuxer] wifi-direct: local candidates=\(candidates.count) servicePort=\(gateway.servicePort) pairing=\(gateway.pairingFileType)")
+                if gateway.pairingFileType == .unknown {
+                    stopLockdowndDirect()
+                    wifiDirectIp = nil
+                    isWifiDirectReachable = false
+                    effectivePeerIp = nil
+                    isEffectivePeerReachable = false
+                    effectivePeerIsWifiDirect = false
+                    vpnIface = nil
+                    derivedPeerIp = nil
+                    derivedPeerSubnetMask = nil
+                    isDerivedPeerIpReachable = false
+                    isOverridePeerIpReachable = false
+                    directChannel = nil
+                    connectionConfigCache?.setDirectChannel?(nil)
+                    lastDirectPairingProtocol = .unknown
+                    return false
+                }
                 if gateway.pairingFileType == .lockdown {
                     wifiDirectIp = resolveLockdowndDirect(candidates: directCandidates)
                 } else {
@@ -279,7 +298,7 @@ actor DeviceConnectionManager {
                 )
                 if effectivePeerIsWifiDirect, let peer = effectivePeerIp {
                     let iface = directCandidates.first { $0.ip == peer }?.iface.lowercased() ?? ""
-                    let viaHotspot = iface.hasPrefix("bridge") || iface.hasPrefix("ap")
+                    let viaHotspot = iface.hasPrefix("bridge")
                     directChannel = gateway.pairingFileType == .lockdown
                         ? (viaHotspot ? "lockdownd 热点直连（\(peer)）" : "lockdownd 直连（\(peer)）")
                         : "Wi-Fi 直连（\(peer)）"
@@ -287,11 +306,12 @@ actor DeviceConnectionManager {
                     directChannel = isEffectivePeerReachable ? "回环隧道（utun）" : nil
                 }
                 connectionConfigCache?.setDirectChannel?(directChannel)
-                if lastConnectionMode == connectionMode && lastDirectDisplay == display {
+                if lastConnectionMode == connectionMode && lastDirectPairingProtocol == gateway.pairingFileType && lastDirectDisplay == display {
                     debugLog("[minimuxer] [iface] wifi-direct: unchanged addresses and route")
                     return false
                 }
                 lastDirectDisplay = display
+                lastDirectPairingProtocol = gateway.pairingFileType
 
                 connectionConfigCache?.setTunnelIfaceIp(display.host)
                 connectionConfigCache?.setTunnelIfaceSubnetMask(display.mask)
@@ -353,9 +373,10 @@ actor DeviceConnectionManager {
         let iface: String
     }
 
-    private func stopLockdowndDirect() {
+    func stopLockdowndDirect() {
         setCachedLockdowndDirectSource(nil)
         lockdowndDirectSource = nil
+        lockdowndDirectMode = nil
         if lockdowndFakeUsbmuxd != nil {
             lockdowndFakeUsbmuxd?.stop()
             lockdowndFakeUsbmuxd = nil
@@ -364,36 +385,43 @@ actor DeviceConnectionManager {
     }
 
     private func resolveLockdowndDirect(candidates: [DirectCandidate]) -> String? {
-        // en0 (Wi-Fi) first, then the personal-hotspot bridge (bridge100/ap*).
-        // Plain connect to the own LAN address times out; the bound-if dial
-        // (dual-stack, mapped dest bound to lo0, source = candidate address)
-        // is the actual transport, and the fake usbmuxd carries it into the
-        // FFI for lockdownd and StartService dynamic ports alike.
-        let v4 = candidates.filter { !$0.ip.contains(":") && !$0.ip.hasPrefix("127.") && !$0.ip.hasPrefix("169.254.") }
+        // en0 (Wi-Fi) first, then the personal-hotspot bridge (bridge100).
+        // Plain connect to the own LAN address fails sandbox/peer checks; the
+        // bound-if dial (dual-stack, mapped dest bound to lo0) verified with
+        // QueryType is the actual transport, and the fake usbmuxd carries it
+        // into the FFI for lockdownd and StartService dynamic ports alike.
+        let eligible = Set(eligibleDirectPeers(candidates.map { $0.ip }))
+        let v4 = candidates.filter {
+            !$0.ip.contains(":")
+            && !$0.ip.hasPrefix("127.")
+            && !$0.ip.hasPrefix("169.254.")
+            && eligible.contains($0.ip)
+        }
         gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
         if v4.isEmpty {
-            debugLog("[minimuxer] lockdownd-direct: no en0/bridge candidate address; on cellular turn on Personal Hotspot, falling back to loopback tunnel")
+            debugLog("[minimuxer] lockdownd-direct: no eligible en0/bridge candidate address; on cellular turn on Personal Hotspot, falling back to loopback tunnel")
             stopLockdowndDirect()
             return nil
         }
         let timeoutMs = max(deviceProbeTimeout, 2000)
         for candidate in v4 {
-            let err = LockdowndDirect.probe(sourceV4: candidate.ip, timeoutMs: timeoutMs)
-            if err == 0 {
-                if lockdowndDirectSource != candidate.ip || lockdowndFakeUsbmuxd == nil {
+            let (mode, err) = LockdowndDirect.probeWithMode(sourceV4: candidate.ip, timeoutMs: timeoutMs)
+            if err == 0, let mode {
+                if lockdowndDirectSource != candidate.ip || lockdowndDirectMode != mode || lockdowndFakeUsbmuxd == nil {
                     stopLockdowndDirect()
                     let gatewayRef = gateway
-                    let server = LockdowndFakeUsbmuxd(sourceV4: candidate.ip) { gatewayRef.pairingFileData }
+                    let server = LockdowndFakeUsbmuxd(sourceV4: candidate.ip, dialMode: mode) { gatewayRef.pairingFileData }
                     guard server.start() else {
                         debugLog("[minimuxer] lockdownd-direct: fake usbmuxd failed to start, falling back to loopback tunnel")
                         return nil
                     }
                     lockdowndFakeUsbmuxd = server
                     lockdowndDirectSource = candidate.ip
+                    lockdowndDirectMode = mode
                     gateway.setDirectUsbmuxdPort(server.port)
                 }
                 setCachedLockdowndDirectSource(candidate.ip)
-                debugLog("[minimuxer] lockdownd-direct: bound-if reachable via \(candidate.iface) \(candidate.ip), fake usbmuxd port \(lockdowndFakeUsbmuxd?.port ?? 0)")
+                debugLog("[minimuxer] lockdownd-direct: bound-if reachable via \(candidate.iface) \(candidate.ip) mode=\(mode.rawValue), fake usbmuxd port \(lockdowndFakeUsbmuxd?.port ?? 0)")
                 return candidate.ip
             }
             debugLog("[minimuxer] lockdownd-direct: bound-if dial via \(candidate.iface) unreachable (\(LockdowndDirect.classify(err)))")
@@ -423,7 +451,7 @@ actor DeviceConnectionManager {
 
     // EXPERIMENT: the device's own LAN address. en0 (Wi-Fi) first, then the
     // personal-hotspot bridge, then other wired en* interfaces. Tunnel,
-    // cellular, loopback and AWDL interfaces are never direct candidates.
+    // point-to-point, cellular, loopback, AP and AWDL interfaces are never direct candidates.
     static func wifiDirectCandidates(from interfaces: Set<NetInfo>) -> [String] {
         wifiDirectCandidateInterfaces(from: interfaces).map { $0.ip }
     }
@@ -432,11 +460,11 @@ actor DeviceConnectionManager {
         func priority(_ name: String) -> Int? {
             let lower = name.lowercased()
             if lower == "en0" { return 0 }
-            if lower.hasPrefix("bridge") || lower.hasPrefix("ap") { return 1 }
+            if lower.hasPrefix("bridge") { return 1 }
             if lower.hasPrefix("en") { return 2 }
             return nil
         }
-        let ordered = interfaces.filter { !($0 is TunnelNetInfo) && $0.isUp && priority($0.name) != nil }
+        let ordered = interfaces.filter { !($0 is TunnelNetInfo) && $0.isUp && !$0.isPointToPoint && priority($0.name) != nil }
             .sorted { (priority($0.name) ?? 3, $0.name) < (priority($1.name) ?? 3, $1.name) }
         var seen = Set<String>()
         var result = [DirectCandidate]()
