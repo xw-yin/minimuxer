@@ -75,6 +75,19 @@ actor DeviceConnectionManager {
         set { lock.withLock { cachedDeviceProbeTimeout = newValue } }
     }
 
+    private nonisolated(unsafe) var cachedLockdowndDirectSource: String?
+
+    // Synchronous readiness/health probes cannot await this actor. This
+    // snapshot lets them recognize the active bound-if peer and probe it
+    // with the same dial instead of a plain connect to the own LAN address.
+    nonisolated var lockdowndDirectSourceSnapshot: String? {
+        lock.withLock { cachedLockdowndDirectSource }
+    }
+
+    private func setCachedLockdowndDirectSource(_ source: String?) {
+        lock.withLock { cachedLockdowndDirectSource = source }
+    }
+
     init(deviceProvider: DeviceProvider, deviceProbeTimeout: Int = MinimuxerConstants.defaultTCPProbeTimeoutMs) {
         self.deviceProvider = deviceProvider
         self.cachedDeviceProbeTimeout = deviceProbeTimeout
@@ -224,6 +237,7 @@ actor DeviceConnectionManager {
                 if gateway.pairingFileType == .lockdown {
                     wifiDirectIp = resolveLockdowndDirect(candidates: directCandidates)
                 } else {
+                    stopLockdowndDirect()
                     wifiDirectIp = await firstReachable(eligibleDirectPeers(candidates))
                 }
                 isWifiDirectReachable = wifiDirectIp != nil
@@ -340,10 +354,11 @@ actor DeviceConnectionManager {
     }
 
     private func stopLockdowndDirect() {
+        setCachedLockdowndDirectSource(nil)
+        lockdowndDirectSource = nil
         if lockdowndFakeUsbmuxd != nil {
             lockdowndFakeUsbmuxd?.stop()
             lockdowndFakeUsbmuxd = nil
-            lockdowndDirectSource = nil
             gateway.setDirectUsbmuxdPort(nil)
         }
     }
@@ -377,6 +392,7 @@ actor DeviceConnectionManager {
                     lockdowndDirectSource = candidate.ip
                     gateway.setDirectUsbmuxdPort(server.port)
                 }
+                setCachedLockdowndDirectSource(candidate.ip)
                 debugLog("[minimuxer] lockdownd-direct: bound-if reachable via \(candidate.iface) \(candidate.ip), fake usbmuxd port \(lockdowndFakeUsbmuxd?.port ?? 0)")
                 return candidate.ip
             }

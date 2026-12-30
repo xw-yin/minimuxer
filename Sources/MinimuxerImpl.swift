@@ -452,6 +452,16 @@ final internal class MinimuxerImpl: MinimuxerAPI {
     }
   
     func testDeviceConnection(ifaddr: String, timeout: Int) -> Bool {
+        // The active lockdownd-direct peer is the device's own en0/bridge
+        // address: a plain connect to it times out even when bound-if dial
+        // just succeeded during endpoint refresh. Probe it with that same
+        // bound-if dial so isReady and health check do not reject a working
+        // direct route. needs proper testing on device
+        if gateway.pairingFileType == .lockdown,
+           gateway.servicePort == MinimuxerConstants.lockdowndPort,
+           connectionManager.lockdowndDirectSourceSnapshot == ifaddr {
+            return LockdowndDirect.probe(sourceV4: ifaddr, timeoutMs: max(timeout, 2000)) == 0
+        }
         return NetworkUtils.testTCP(ip: ifaddr, port: self.gateway.servicePort, timeoutMs: timeout)
     }
 
