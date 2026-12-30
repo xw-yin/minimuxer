@@ -125,6 +125,7 @@ final class LockdowndFakeUsbmuxd: @unchecked Sendable {
     private(set) var port: UInt16 = 0
     private let lock = NSLock()
     private var stopped = false
+    private let acceptExited = DispatchSemaphore(value: 0)
 
     init(sourceV4: String, pairingDataProvider: @escaping @Sendable () -> Data?) {
         self.sourceV4 = sourceV4
@@ -155,20 +156,37 @@ final class LockdowndFakeUsbmuxd: @unchecked Sendable {
         listenFd = fd
         port = UInt16(bigEndian: actual.sin_port)
         debugLog("[minimuxer] lockdownd-direct: fake usbmuxd listening 127.0.0.1:\(port) src=\(sourceV4)")
-        Thread.detachNewThread { [weak self] in self?.acceptLoop() }
+        Thread.detachNewThread { [weak self] in self?.acceptLoop(fd) }
         return port != 0
     }
 
     func stop() {
-        lock.withLock { stopped = true }
-        if listenFd >= 0 { shutdown(listenFd, SHUT_RDWR); close(listenFd); listenFd = -1 }
+        let alreadyStopped = lock.withLock { let was = stopped; stopped = true; return was }
+        guard listenFd >= 0, !alreadyStopped else { return }
+        // Wait for the accept thread to leave before closing: on Darwin
+        // close() does not wake a thread blocked in accept(), and the
+        // freed fd number can be reused by a rebuilt listener, letting
+        // the stale thread steal its connections and dial with the old
+        // source address. acceptLoop polls with a timeout and checks
+        // `stopped`, so this returns within one poll interval.
+        _ = acceptExited.wait(timeout: .now() + 2)
+        shutdown(listenFd, SHUT_RDWR); close(listenFd); listenFd = -1
     }
 
     private var isStopped: Bool { lock.withLock { stopped } }
 
-    private func acceptLoop() {
+    private func acceptLoop(_ fd: Int32) {
+        defer { acceptExited.signal() }
         while !isStopped {
-            let client = accept(listenFd, nil, nil)
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let pr = poll(&pfd, 1, 250)
+            if pr == 0 { continue }
+            if pr < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if isStopped { return }
+            let client = accept(fd, nil, nil)
             if client < 0 {
                 if isStopped { return }
                 continue
