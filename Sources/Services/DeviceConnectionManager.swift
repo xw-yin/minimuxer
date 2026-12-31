@@ -257,7 +257,10 @@ actor DeviceConnectionManager {
                     wifiDirectIp = resolveLockdowndDirect(candidates: directCandidates)
                 } else {
                     stopLockdowndDirect()
-                    wifiDirectIp = await firstReachable(eligibleDirectPeers(candidates))
+                    // RemotePairing (port 49152) cannot self-connect to the device's own
+                    // LAN IP on-device: remoted accepts TCP then resets/rejects PairVerify
+                    // (falsely classified as invalidPairing). Go straight to loopback utun.
+                    wifiDirectIp = nil
                 }
                 isWifiDirectReachable = wifiDirectIp != nil
 

@@ -29,6 +29,8 @@ public struct RPPairingFile: PairingFile {
         "public_key",
         "identifier"
     ]
+    fileprivate static let optionalKeys: Set<String> = ["alt_irk"]
+    fileprivate static var allowedKeys: Set<String> { requiredKeys.union(optionalKeys) }
 
     fileprivate static func missingKeys(in plist: [String: any Sendable]) -> [String] {
         return Self.requiredKeys.filter { plist[$0] == nil }
@@ -69,10 +71,11 @@ public struct LockdownPairingFile: PairingFile {
         "HostID",
         "RootCertificate",
         "UDID",
-        "EscrowBag",
         "HostCertificate",
         "DeviceCertificate"
     ]
+    fileprivate static let optionalKeys: Set<String> = ["EscrowBag"]
+    fileprivate static var allowedKeys: Set<String> { requiredKeys.union(optionalKeys) }
 
     fileprivate static func missingKeys(in plist: [String: any Sendable]) -> [String] {
         return Self.requiredKeys.filter { plist[$0] == nil }
@@ -161,9 +164,9 @@ public enum PairingFileParser {
         let mode = try validatePairingFile(from: plist, preferred: preferred)
         let allowedKeys = switch mode {
         case .rppairing:
-            RPPairingFile.requiredKeys
+            RPPairingFile.allowedKeys
         case .lockdown:
-            LockdownPairingFile.requiredKeys
+            LockdownPairingFile.allowedKeys
         case .unknown:
             throw PairingError.invalidPlist("Unknown pairing file format")
         }

@@ -290,9 +290,11 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 if let baseAddress = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) {
                     verboseLog("[IdeviceGateway] start() calling rp_pairing_file_from_bytes")
                     let err = rp_pairing_file_from_bytes(baseAddress, UInt(data.count), &pairingFile)
-                    if err != nil {
-                        debugLog("[IdeviceGateway] start() rp_pairing_file_from_bytes failed")
-                        throw IdeviceGatewayError(.invalidPairingFile, reason: "rp_pairing_file_from_bytes failed")
+                    if let err {
+                        let msg = getErrorMessage(from: err)
+                        safeFreeError(err)
+                        debugLog("[IdeviceGateway] start() rp_pairing_file_from_bytes failed: \(msg)")
+                        throw IdeviceGatewayError(.invalidPairingFile, reason: "rp_pairing_file_from_bytes failed: \(msg)")
                     }
                 }
             }
@@ -306,9 +308,11 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 if let baseAddress = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) {
                     verboseLog("[IdeviceGateway] start() loading lockdown pairing file bytes")
                     let err = idevice_pairing_file_from_bytes(baseAddress, UInt(data.count), &pairingFile)
-                    if err != nil {
-                        debugLog("[IdeviceGateway] start() idevice_pairing_file_from_bytes failed")
-                        throw IdeviceGatewayError(.invalidPairingFile, reason: "idevice_pairing_file_from_bytes failed")
+                    if let err {
+                        let msg = getErrorMessage(from: err)
+                        safeFreeError(err)
+                        debugLog("[IdeviceGateway] start() idevice_pairing_file_from_bytes failed: \(msg)")
+                        throw IdeviceGatewayError(.invalidPairingFile, reason: "idevice_pairing_file_from_bytes failed: \(msg)")
                     }
                     verboseLog("[IdeviceGateway] start() loaded lockdown pairingFile successfully")
                 }
@@ -837,20 +841,22 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     }
 
     private func isPairingError(_ err: UnsafeMutablePointer<IdeviceFfiError>) -> Bool {
-        if PairingErrorCode(rawValue: err.pointee.code) != nil {
+        let code = err.pointee.code
+        let msg = err.pointee.message.map { String(cString: $0).lowercased() } ?? ""
+        if code == 1 || isTransientServiceFailureMessage(msg) {
+            return false
+        }
+        if PairingErrorCode(rawValue: code) != nil {
             return true
         }
-        
-        if let msgPtr = err.pointee.message {
-            let msg = String(cString: msgPtr).lowercased()
-            if msg.contains("invalidconf")      || 
-               msg.contains("pairing")          || 
-               msg.contains("handshake")        ||
-               msg.contains("bad_certificate")  || 
-               msg.contains("certificate_unknown") 
-            {
-                return true
-            }
+        if msg.contains("invalidconf")         ||
+           msg.contains("invalidhostid")       ||
+           msg.contains("pairing")             ||
+           msg.contains("bad_certificate")     ||
+           msg.contains("certificate_unknown") ||
+           msg.contains("alertreceived")
+        {
+            return true
         }
         return false
     }
@@ -858,14 +864,23 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private func isTransientServiceFailureMessage(_ message: String) -> Bool {
         let lower = message.lowercased()
         return lower.contains("broken pipe") ||
+               lower.contains("brokenpipe") ||
                lower.contains("os { code: 32") ||
                lower.contains("connection reset") ||
+               lower.contains("connectionreset") ||
                lower.contains("os { code: 54") ||
                lower.contains("unexpected eof") ||
+               lower.contains("unexpectedeof") ||
                lower.contains("os { code: 57") ||
                lower.contains("not connected") ||
                lower.contains("timed out") ||
+               lower.contains("timedout") ||
                lower.contains("os { code: 60") ||
+               lower.contains("connectionrefused") ||
+               lower.contains("connection refused") ||
+               lower.contains("no route to host") ||
+               lower.contains("close_notify") ||
+               lower.contains("peer closed connection") ||
                lower.contains("muxererror") ||
                lower.contains("ioerror")
     }
@@ -1226,7 +1241,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         } else if usesCoreDevice {
             do {
                 return try performWithService(connect: connectRP, cleanup: cleanup, serviceName: serviceName, action: action)
-            } catch let gwErr as IdeviceGatewayError where pairingFileType == .lockdown && isTransientServiceFailureMessage(gwErr.reason) {
+            } catch let gwErr as IdeviceGatewayError where pairingFileType == .lockdown && gwErr.code != .invalidPairingFile && (isTransientServiceFailureMessage(gwErr.reason) || gwErr.code == .connectionFailed || gwErr.reason.contains("CoreDevice tunnel") || gwErr.reason.contains("ServiceNotFound") || gwErr.reason.contains("InvalidService")) {
                 debugLog("[SIDESTORE_COREDEVICE] CoreDevice RSD service (\(serviceName)) failed (\(gwErr.reason)); trying Lockdown TCP service with active Lockdown heartbeat")
                 return try performWithTcpService(connect: connectLockdown, cleanup: cleanup, serviceName: serviceName, action: action)
             }
@@ -1326,7 +1341,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                     cleanup: lockdownd_client_free,
                     serviceName: "lockdownd"
                 ) { try queryValue($0, startSession: false) }
-            } catch let gwErr as IdeviceGatewayError where pairingFileType == .lockdown && isTransientServiceFailureMessage(gwErr.reason) {
+            } catch let gwErr as IdeviceGatewayError where pairingFileType == .lockdown && gwErr.code != .invalidPairingFile {
                 debugLog("[SIDESTORE_COREDEVICE] CoreDevice RSD lockdownd failed (\(gwErr.reason)); trying Lockdown TCP service")
                 return try performWithTcpService(
                     connect: lockdownd_connect,
